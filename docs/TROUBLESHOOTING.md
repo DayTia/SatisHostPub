@@ -18,6 +18,12 @@ Check **Logs** for the last SteamCMD message. Leave at least **33 GiB free** on 
 
 Wait for the server install to finish before using the power lever. In **Updates**, check that SatisHost sees a complete dedicated server. Read the last lines in **Logs**. If SatisHost reports a missing Microsoft Visual C++ runtime, use the in-app preparation action. If another process already owns the game port, stop that process intentionally or choose a different port in SatisHost.
 
+## Quick Start asks for an existing administrator password after reinstall
+
+Satisfactory keeps settings for each game port separately from the SatisHost installation. Reinstalling the app does not reset those settings. If Quick Start says the server already has an administrator, use that server's administrator password, not the player or Steam password.
+
+For an independent server profile, stop the server and choose a free game/API port under **Settings > Connection** before starting again. Use a different reliable TCP port if another server uses the default. Your worlds remain on disk. Connect to the new port in Satisfactory's Server Manager.
+
 ## Players cannot join from another network
 
 Separate local startup from remote connectivity: first check that the server is online and that a client on your LAN can join. Verify the ports shown in SatisHost, firewall/router settings and whether your Internet provider uses carrier-grade NAT. A router mapping or displayed IP address is not proof that an outside client can join.
