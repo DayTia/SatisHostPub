@@ -1,0 +1,83 @@
+{
+  "source": "SatisHost-Breaker-3D-Panel-v8.html",
+  "sha256": "0cd2284f62b3e7c89dddbe11b34f6a65e418e9a3a255f1726ba270bbd0e26829",
+  "images": {
+    "baseplate": {
+      "width_px": 540,
+      "height_px": 675,
+      "sha256_rgba": "084798373bbd70148e7c955d5b21c4cb8a8a5515e78065cb4f47d5af945945f3",
+      "sha256_webp": "c5b7cf8562b2e255c10ca85d0bd295f5ea993f58548847a2ad2f530611dbb790",
+      "sha256_png": "92f61c1c8fbdf5a6a2b148fd718443d7c623aca97c4887238deb6b3877dda8c7"
+    },
+    "pilot-lamp": {
+      "width_px": 157,
+      "height_px": 160,
+      "sha256_rgba": "a433ba0994431b02ebf90e92e39fca515199f7f9bb8feb0491bcadaae80fe0a5",
+      "sha256_webp": "d002aa8bc171695d6dadb136a0d4ddc06eb296463dd22c52f3c5bab0c22701cd",
+      "sha256_png": "867bff734ae2ff04463d03004ab4b3d70d721403586b7aae6b16421479ee5053"
+    }
+  },
+  "sounds": {
+    "detent": {
+      "format": "PCM S16LE",
+      "channels": 1,
+      "sample_rate_hz": 24000,
+      "frames": 3648,
+      "duration_seconds": 0.152,
+      "sha256_pcm": "91a23d2cbd0c1d78d37d30c1b639ea092617a1fc94608c898ed1b1d1bad954fe",
+      "sha256_wav": "b1328514d18cd1d62b9bd26723fd695448b6efe7c38c0e91af7987743f434eed"
+    },
+    "latch": {
+      "format": "PCM S16LE",
+      "channels": 1,
+      "sample_rate_hz": 24000,
+      "frames": 15360,
+      "duration_seconds": 0.64,
+      "sha256_pcm": "b9a1fe8af2a7c7e3685c30afd85bf9e6aff2f0cdc27523f6429907aff97a136d",
+      "sha256_wav": "41e2d2df2cb65cf0dbce69ecb41755391eeda927c2bfee34992845d932a7d45f"
+    },
+    "stop": {
+      "format": "PCM S16LE",
+      "channels": 1,
+      "sample_rate_hz": 24000,
+      "frames": 7440,
+      "duration_seconds": 0.31,
+      "sha256_pcm": "7aa217a718797694e8d8eb26a3fb4e18cc4daa3ea822720c6299fdf8dd97c940",
+      "sha256_wav": "6be1ea256c1a9eb95b41a6ca15f303978fc769f42bd70ed8d57900a4660bccdc"
+    },
+    "crash": {
+      "format": "PCM S16LE",
+      "channels": 1,
+      "sample_rate_hz": 24000,
+      "frames": 19680,
+      "duration_seconds": 0.82,
+      "sha256_pcm": "6a803591e99731c8a646069609d00103cc049cef19397772388e257eb97bfcce",
+      "sha256_wav": "921989cb93036c5433f5eb0b46999b5b4e8d623436aefc87c0c0086101c7dde3"
+    },
+    "reset": {
+      "format": "PCM S16LE",
+      "channels": 1,
+      "sample_rate_hz": 24000,
+      "frames": 5520,
+      "duration_seconds": 0.23,
+      "sha256_pcm": "708fff7441b8c9f63b24c6cdbbff2eb7bba0cff25d0fc3df37821a6bd44784d7",
+      "sha256_wav": "e5477983f697373d8cf3448b7349a653b57ca1d08f5e287c66e4a322e37e7aa3"
+    },
+    "restart": {
+      "format": "PCM S16LE",
+      "channels": 1,
+      "sample_rate_hz": 24000,
+      "frames": 10680,
+      "duration_seconds": 0.445,
+      "sha256_pcm": "b104a250fcf8eb45b1010cfd8baa0cbcb775cf88027f7321c9e2f1fac43502a6",
+      "sha256_wav": "7f0c467a69274c4601ef2445ef1c787b69bc9b0bded4ce46effeefb24fc420e1",
+      "derived_not_v8": true,
+      "derived_from": [
+        "stop",
+        "latch",
+        "reset",
+        "authored coil pickup"
+      ]
+    }
+  }
+}

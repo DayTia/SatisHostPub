@@ -37,3 +37,26 @@
 [More troubleshooting and removal instructions](docs/TROUBLESHOOTING.md) · [Report a bug](https://github.com/DayTia/SatisHostPub/issues/new/choose) · [Third-party notices](docs/THIRD_PARTY.md)
 
 Satisfactory belongs to Coffee Stain Studios. SatisHost is not affiliated with Coffee Stain Studios or Valve.
+
+## Build from source
+
+The application and installer are written in Rust. This repository contains the source for the public Windows build, not the dedicated server itself.
+
+On Windows x64, install Rust with its MSVC target, Visual Studio Build Tools with **Desktop development with C++**, and a Windows SDK. From the repository root:
+
+~~~powershell
+rustup target add x86_64-pc-windows-msvc
+$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = '-C target-feature=+crt-static'
+cargo build --release --locked --target x86_64-pc-windows-msvc
+cargo test --release --locked --target x86_64-pc-windows-msvc --bin satishost
+~~~
+
+To package the app, also install Python 3:
+
+~~~powershell
+.\packaging\Build-Setup.ps1 -Hub '.\target\x86_64-pc-windows-msvc\release\satishost.exe' -Output '.\SatisHostSetup.exe' -Test
+~~~
+
+For the release snapshot, use [source-v0.1.3](https://github.com/DayTia/SatisHostPub/tree/source-v0.1.3) or download **SatisHost-Source-v0.1.3.zip** from the release. The original release tag predates source publication and is unchanged.
+
+Source is published for inspection and compilation. Third-party components retain their [respective licenses](docs/THIRD_PARTY.md). No separate SatisHost source license has been declared here.

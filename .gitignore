@@ -1,0 +1,8 @@
+/target/
+/.toolchain/
+/.research/
+/.local/
+*.pfx
+*.pem
+*.sav
+.env

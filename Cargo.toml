@@ -1,0 +1,42 @@
+[package]
+name = "satishost"
+version = "0.1.3"
+edition = "2024"
+rust-version = "1.88"
+description = "Native Windows operations hub for Satisfactory Dedicated Server"
+
+[features]
+power-preview-only = []
+
+[dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "ico"] }
+anyhow = "1.0"
+base64 = "0.22"
+eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow"] }
+fs2 = "0.4"
+keyvalues-parser = "0.2"
+quick-xml = "0.41"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "multipart", "rustls-tls"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["std"] }
+serde_json = "1"
+sha2 = "0.10"
+socket2 = "0.6"
+sysinfo = { version = "0.33", default-features = false, features = ["system"] }
+tempfile = "3.15"
+zeroize = "1.8"
+zip = { version = "4.6", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies]
+rfd = { version = "0.15", default-features = false }
+raw-window-handle = "0.6"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_Security_WinTrust", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_Storage_FileSystem", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+rcgen = "0.13"
+png = "0.18"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
