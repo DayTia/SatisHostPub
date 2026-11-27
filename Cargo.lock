@@ -2318,7 +2318,7 @@ dependencies = [
 
 [[package]]
 name = "satishost"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

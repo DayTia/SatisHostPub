@@ -109,6 +109,15 @@ impl Hub {
                     "This server already has an administrator. Enter the password set in Satisfactory’s Server Manager, not a Steam password or player join password."
                 },
             );
+            if !new {
+                muted(
+                    ui,
+                    format!(
+                        "Game port {}. Reinstalling SatisHost does not reset the game's password. For a separate setup, stop the server and choose an unused port in Connection.",
+                        v.config.port
+                    ),
+                );
+            }
             if new {
                 ui.label("Server name");
                 ui.add(

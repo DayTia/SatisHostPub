@@ -493,6 +493,18 @@ impl Hub {
                     let access_saved = self.guided_player_access(ui, v, ready);
                     ui.add_space(4.0);
                     self.guided_breaker(ui, v, ready && access_saved);
+                    if v.has_saved_server_profile {
+                        ui.add_space(6.);
+                        ui.label(RichText::new("Existing server settings found").color(ORANGE).strong());
+                        muted(ui, format!(
+                            "Port {} already has a Satisfactory server profile. Starting here keeps its administrator password. For a clean server profile, choose an unused port. This does not delete your worlds.",
+                            v.config.port
+                        ));
+                        if button(ui, true, "Review server port") {
+                            self.settings_tab = SettingsTab::Connection;
+                            self.go(Page::Settings);
+                        }
+                    }
                 } else {
                     ui.label(display(status, 22.0).color(color));
                     muted(ui, detail);

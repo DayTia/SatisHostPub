@@ -80,6 +80,14 @@ impl Config {
         Ok(config)
     }
 
+    /// A new hub installation does not remove the game's per-port server settings.
+    /// Check only metadata: the saved credentials and world files are never read here.
+    pub fn has_saved_server_profile(&self) -> bool {
+        let filename = format!("ServerSettings.{}.sav", self.port);
+        fs::symlink_metadata(self.saved.join("SaveGames").join(filename))
+            .is_ok_and(|metadata| metadata.file_type().is_file())
+    }
+
     pub fn access_mode(&self) -> AccessMode {
         self.access_mode.unwrap_or_else(|| {
             if self.bind.is_some_and(|address| address.is_loopback()) {
@@ -937,5 +945,26 @@ mod tests {
             assert!(save_name(value).is_err(), "{value}");
         }
         assert_eq!(save_name(" Copper Works ").unwrap(), "Copper Works");
+    }
+}
+
+#[cfg(test)]
+mod saved_server_profile_tests {
+    use super::*;
+
+    #[test]
+    fn detects_a_game_profile_only_for_the_selected_port_without_reading_it() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let saves = temp.path().join("SaveGames");
+        fs::create_dir(&saves)?;
+        fs::write(saves.join("ServerSettings.7777.sav"), b"opaque game settings")?;
+        let mut config = Config { saved: temp.path().to_path_buf(), ..Config::default() };
+        assert!(config.has_saved_server_profile());
+        config.port = 7787;
+        assert!(!config.has_saved_server_profile());
+        fs::create_dir(saves.join("ServerSettings.7787.sav"))?;
+        assert!(!config.has_saved_server_profile());
+        assert_eq!(fs::read(saves.join("ServerSettings.7777.sav"))?, b"opaque game settings");
+        Ok(())
     }
 }

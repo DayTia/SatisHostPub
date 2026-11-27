@@ -2,10 +2,10 @@
 
 ## The download is blocked or shows an unknown publisher
 
-SatisHost 0.1.3 is not Authenticode-signed and may trigger Windows SmartScreen. Download Setup from the official [SatisHost release page](https://github.com/DayTia/SatisHostPub/releases/latest) and compare its hash with the release's **SHA256SUMS.txt**:
+SatisHost Setup is not Authenticode-signed and may trigger Windows SmartScreen. Download Setup from the official [SatisHost release page](https://github.com/DayTia/SatisHostPub/releases/latest) and compare its hash with the release's **SHA256SUMS.txt**:
 
 ~~~powershell
-Get-FileHash .\SatisHost-Setup-v0.1.3-win-x64.exe -Algorithm SHA256
+Get-FileHash .\SatisHost-Setup-v0.1.4-win-x64.exe -Algorithm SHA256
 ~~~
 
 If the hash differs, discard the download. Do not disable Windows protections or bypass an organisation's policy.

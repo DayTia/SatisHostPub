@@ -56,6 +56,7 @@ pub struct View {
     pub has_token: bool,
     pub can_setup_connection: bool,
     pub setup_state: SetupState,
+    pub has_saved_server_profile: bool,
     pub password_target: Option<Endpoint>,
     pub config: Config,
     pub install: Install,
@@ -580,6 +581,7 @@ impl Worker {
         self.refresh_steam();
         let config = &self.view.config;
         self.view.install = files::inspect(&config.server);
+        self.view.has_saved_server_profile = config.has_saved_server_profile();
         #[cfg(windows)]
         {
             let engine = config.server.join("Engine/Binaries/Win64");
@@ -1531,7 +1533,7 @@ impl Worker {
         );
         let token = match result {
             Err(error) if api::game_error(&error, "wrong_password") => bail!(
-                "The game did not accept that administrator password. Enter the existing admin password from Satisfactory's Server Manager, not the player join password."
+                "The server rejected that administrator password. Check the same server and port in Satisfactory's Server Manager. The player join password is separate. Reinstalling SatisHost does not reset the game's administrator password."
             ),
             reply => Self::take_login_token(reply?)?,
         };

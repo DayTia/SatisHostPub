@@ -17,7 +17,7 @@
 
 ## Installation
 
-1. Open [Releases](https://github.com/DayTia/SatisHostPub/releases/latest) and download **SatisHost-Setup-v0.1.3-win-x64.exe** from **Assets**. GitHub's source ZIP is not the installer.
+1. Open [Releases](https://github.com/DayTia/SatisHostPub/releases/latest) and download the Windows x64 Setup executable from **Assets**. GitHub's source ZIP is not the installer.
 2. Run Setup and pick a folder on the drive where you want the server files. For a fresh install, allow **at least 33 GiB free** and an Internet connection. The installer is about **9.1 MiB**; SteamCMD and the dedicated server are downloaded separately. One verified installation used about **14.7 GiB** before saves, mods and backups.
 3. Optionally prepare SteamCMD and install the dedicated server during Setup. If you skip those options, open **Quick Start** in SatisHost and install the server there.
 4. In **Quick Start**, select **LAN** or **Internet**. The choice saves automatically. When it is saved, click the power lever or pull it down. Set the admin password in **Secure**, then create or import a save in **World**. The admin password is separate from the player join password.
