@@ -1,0 +1,39 @@
+# SatisHost
+
+**Set up and manage a Satisfactory Dedicated Server on Windows.** Install the server, start it with a single power lever, and manage worlds, ports, updates and logs without juggling console windows.
+
+[![Download SatisHost for Windows](https://img.shields.io/badge/Download-Windows%20x64-F28C42?style=for-the-badge&logo=github)](https://github.com/DayTia/SatisHostPub/releases/latest) · [Installation](#installation) · [Troubleshooting](docs/TROUBLESHOOTING.md)
+
+![SatisHost dashboard with the power lever, server health, tick rate and recent log output](media/dashboard.png)
+
+*Dashboard shown with sample data. SatisHost is an unofficial companion to Satisfactory, not the game itself.*
+
+## What it does
+
+- **Quick Start:** install or find the dedicated server, choose LAN or Internet, set the admin password and create or import a world.
+- **Server controls:** start, stop and restart the server. See player count, tick rate, service status and live output in one place.
+- **Worlds and mods:** manage saves and starting areas, and review which compatible server mods are enabled.
+- **Updates and diagnostics:** manage SteamCMD, check game builds, keep local rollback snapshots and export logs.
+
+## Installation
+
+1. Open [Releases](https://github.com/DayTia/SatisHostPub/releases/latest) and download **SatisHost-Setup-v0.1.3-win-x64.exe** from **Assets**. GitHub's source ZIP is not the installer.
+2. Run Setup and pick a folder on the drive where you want the server files. For a fresh install, allow **at least 33 GiB free** and an Internet connection. The installer is about **9.1 MiB**; SteamCMD and the dedicated server are downloaded separately. One verified installation used about **14.7 GiB** before saves, mods and backups.
+3. Optionally prepare SteamCMD and install the dedicated server during Setup. If you skip those options, open **Quick Start** in SatisHost and install the server there.
+4. In **Quick Start**, select **LAN** or **Internet**. The choice saves automatically. When it is saved, click the power lever or pull it down. Set the admin password in **Secure**, then create or import a save in **World**. The admin password is separate from the player join password.
+
+| Windows setup | Quick Start |
+| --- | --- |
+| ![SatisHost installer choices](media/installer.png) | ![First-run installer step in SatisHost Quick Start](media/quick-start.png) |
+
+[See the installation progress screen](media/installer-progress.png). To update an installer-managed copy, close the hub and run Setup in the same folder. Keep a backup of worlds before changing installations or opting into a full removal.
+
+## Before you start
+
+- **Windows SmartScreen:** this build is unsigned. Verify the download against the SHA-256 file on the release page before running it.
+- **Internet hosting:** Internet mode does not open router ports by itself. Test from another network before sharing your address. The usual game/API port is **7777 TCP and UDP**; check the reliable messaging port shown in the app separately.
+- **Mods:** use matching game, mod loader and mod versions on server and clients. Back up a modded world before changing its mod list.
+
+[More troubleshooting and removal instructions](docs/TROUBLESHOOTING.md) · [Report a bug](https://github.com/DayTia/SatisHostPub/issues/new/choose) · [Third-party notices](docs/THIRD_PARTY.md)
+
+Satisfactory belongs to Coffee Stain Studios. SatisHost is not affiliated with Coffee Stain Studios or Valve.
