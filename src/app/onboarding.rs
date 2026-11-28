@@ -156,7 +156,7 @@ fn quick_panel(ui: &mut egui::Ui, draw: impl FnOnce(&mut egui::Ui)) {
 fn step_intro(ui: &mut egui::Ui, step: SetupStep) {
     let screen_height = ui.ctx().screen_rect().height();
     let short_start =
-        step == SetupStep::Start && (screen_height < 560. || ui.available_width() < 500.);
+        step == SetupStep::Start;
     Frame::new()
         .fill(STEEL)
         .corner_radius(14)
@@ -437,10 +437,20 @@ fn network_status(ui: &mut egui::Ui, index: usize) {
     let labels = NET_STATUS.map(|s| ui.painter().layout(s.into(), font.clone(), MUTED, w));
     let h = labels.iter().map(|l| l.size().y).fold(0., f32::max);
     let (r, _) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
-    ui.painter().galley(
-        r.min,
-        labels[index].clone(),
-        if index == 4 { ORANGE } else { MUTED },
+    let now = ui.input(|i| i.time);
+    let transition_id = ui.make_persistent_id("network-status-change");
+    let started = ui.data_mut(|d| {
+        let old = d.get_temp::<(usize, f64)>(transition_id);
+        if let Some((previous, at)) = old && previous == index { return at; }
+        let at = if old.is_some() { now } else { now - 1. };
+        d.insert_temp(transition_id, (index, at));
+        at
+    });
+    let t = if ui.style().animation_time <= 0. { 1. } else { ((now - started) / 0.16).clamp(0., 1.) as f32 };
+    if t < 1. { ui.ctx().request_repaint(); }
+    let ink = if index == 4 { ORANGE } else { MUTED };
+    ui.painter().galley_with_override_text_color(
+        r.min, labels[index].clone(), ink.gamma_multiply(0.74 + 0.26 * t),
     );
 }
 
@@ -490,20 +500,41 @@ impl Hub {
                 }
                 let (status, detail, color) = dashboard::link_status(&v.link);
                 if dashboard::can_start(v) {
-                    let access_saved = self.guided_player_access(ui, v, ready);
-                    ui.add_space(4.0);
-                    self.guided_breaker(ui, v, ready && access_saved);
-                    if v.has_saved_server_profile {
-                        ui.add_space(6.);
-                        ui.label(RichText::new("Existing server settings found").color(ORANGE).strong());
-                        muted(ui, format!(
-                            "Port {} already has a Satisfactory server profile. Starting here keeps its administrator password. For a clean server profile, choose an unused port. This does not delete your worlds.",
-                            v.config.port
-                        ));
-                        if button(ui, true, "Review server port") {
-                            self.settings_tab = SettingsTab::Connection;
-                            self.go(Page::Settings);
-                        }
+                    // Give connection controls a genuine column. The previous third-width
+                    // rack wrapped each port action onto a new line at laptop scale.
+                    let width = ui.available_width();
+                    if width >= 500. {
+                        let lever_width = if width >= 630. { 146. } else { 107. };
+                        let fields_width = width - lever_width - ui.spacing().item_spacing.x;
+                        let from = ui.next_widget_position();
+                        let around = |left: f32, lane_width: f32| egui::Rect::from_min_size(
+                            from + egui::vec2(left, 0.),
+                            // Child UIs can grow vertically; only reserve their
+                            // actual used heights in the parent, not its max rect.
+                            egui::vec2(lane_width, 0.),
+                        );
+                        let mut fields = ui.new_child(egui::UiBuilder::new()
+                            .id_salt("guided-start-connection")
+                            .max_rect(around(0., fields_width))
+                            .layout(egui::Layout::top_down(egui::Align::Min)));
+                        fields.set_width(fields_width);
+                        let access = self.guided_player_access(&mut fields, v, ready);
+                        fields.add_space(4.);
+                        let port = self.guided_port(&mut fields, v, ready);
+                        self.guided_profile_hint(&mut fields, v);
+
+                        let mut lever = ui.new_child(egui::UiBuilder::new()
+                            .id_salt("guided-start-lever")
+                            .max_rect(around(width - lever_width, lever_width))
+                            .layout(egui::Layout::top_down(egui::Align::Min)));
+                        lever.set_width(lever_width);
+                        self.guided_breaker(&mut lever, v, ready && access && port);
+                        ui.advance_cursor_after_rect(fields.min_rect().union(lever.min_rect()));
+                    } else {
+                        let access = self.guided_player_access(ui, v, ready);
+                        let port = self.guided_port(ui, v, ready);
+                        self.guided_profile_hint(ui, v);
+                        self.guided_breaker(ui, v, ready && access && port);
                     }
                 } else {
                     ui.label(display(status, 22.0).color(color));
@@ -545,6 +576,9 @@ impl Hub {
     fn quick_world(&mut self, ui: &mut egui::Ui, v: &View, ready: bool) {
         let mut task = self.quick.world_task;
         if task.is_none() {
+            self.join_password_panel(ui, v, ready);
+            muted(ui, "Optional: skip the player password by choosing a world below.");
+            ui.add_space(5.);
             first_world_choices(ui, &mut task);
         } else {
             choices(
@@ -560,7 +594,14 @@ impl Hub {
         self.quick.world_task = task;
         ui.add_space(5.);
         match task {
-            None => self.join_password_panel(ui, v, ready),
+            None => {
+                if v.sessions.as_ref().is_some_and(|s| !s.sessions.is_empty())
+                    && button(ui, ready, "Browse saved worlds")
+                {
+                    self.worlds_tab = WorldsTab::Library;
+                    self.go(Page::Worlds);
+                }
+            },
             Some(WorldTask::Create) => self.create_world(ui, v, ready),
             Some(WorldTask::Import) => {
                 if let Some((name, completed)) = self.quick.upload.as_ref()
@@ -652,6 +693,61 @@ impl Hub {
         saved != AccessMode::ThisPc && self.pending.is_none() && !failed
     }
 
+    fn guided_profile_hint(&mut self, ui: &mut egui::Ui, v: &View) {
+        if v.has_saved_server_profile {
+            ui.label(RichText::new("Existing server profile").color(ORANGE).strong());
+            muted(ui, "This port keeps its administrator password. Choose an unused port for a new profile; your worlds stay on disk.");
+        }
+    }
+
+    fn guided_port(&mut self, ui: &mut egui::Ui, v: &View, ready: bool) -> bool {
+        use crate::files::network::GAME_PORT;
+        let id = ui.make_persistent_id(("quick-game-port", v.config.port));
+        let mut draft = ui.data(|data| data.get_temp::<String>(id))
+            .unwrap_or_else(|| v.config.port.to_string());
+        let allowed = ready && self.pending.is_none()
+            && !v.router_status.as_ref().is_some_and(|r| r.has_owned);
+        let mut next_port = None;
+        ui.horizontal_wrapped(|ui| {
+            let label = ui.label(display("Game port", 15.));
+            let input = ui.add_enabled(allowed, egui::TextEdit::singleline(&mut draft)
+                .id_salt("quick-game-port-input").desired_width(53.).char_limit(5)
+                .hint_text(GAME_PORT.to_string())).labelled_by(label.id);
+            draft.retain(|ch| ch.is_ascii_digit());
+            let picked = draft.parse::<u16>().ok().filter(|p| *p > 0);
+            if picked != Some(v.config.port) {
+                let apply = button(ui, allowed && picked.is_some(), "Apply");
+                if allowed && (apply || input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                    next_port = picked;
+                }
+            }
+            if draft != GAME_PORT.to_string() {
+                if button(ui, allowed, "Default") {
+                    draft = GAME_PORT.to_string();
+                    if v.config.port != GAME_PORT { next_port = Some(GAME_PORT); }
+                }
+            } else {
+                muted(ui, "Default");
+            }
+        });
+        if let Some(port) = next_port {
+            let mut config = v.config.clone();
+            config.port = port;
+            match config.validate() {
+                Ok(()) => self.send(Action::Configure(Box::new(config))),
+                Err(error) => self.input_error = error.to_string(),
+            }
+        }
+        let selected = draft.parse::<u16>().ok().filter(|port| *port > 0);
+        if selected.is_none() {
+            muted(ui, "Enter a port from 1 to 65535.");
+        } else if selected != Some(v.config.port) {
+            muted(ui, "Apply the new port before starting.");
+        }
+        ui.data_mut(|data| data.insert_temp(id, draft));
+        selected == Some(v.config.port) && self.pending.is_none()
+    }
+
     fn guided_breaker(&mut self, ui: &mut egui::Ui, v: &View, ready: bool) {
         let operable = ready
             && self.confirm.is_none()
@@ -696,14 +792,12 @@ impl Hub {
                     .size(15.)
                     .color(if operable { ORANGE } else { MUTED }),
             );
-            let hint = if operable {
-                "Click the lever, pull it down, or press Enter when focused."
-            } else if matches!(v.link, Link::Starting) {
+            let hint = if matches!(v.link, Link::Starting) {
                 "Waiting for the server to start."
-            } else if self.pending.is_some() {
-                "Waiting for player access to be saved."
             } else {
-                "Choose player access before starting."
+                // The access row explains why startup is unavailable. Keep
+                // instructions fixed here while LAN/Internet saves.
+                "Pull down to start. Click or Enter also works."
             };
             ui.add(egui::Label::new(RichText::new(hint).size(12.).color(MUTED)).wrap());
         });
@@ -780,9 +874,13 @@ impl Hub {
                 .as_ref()
                 .is_some_and(|g| g.is_game_running == Some(false))
         {
-            ui.label(display("Start a session", 18.));
-            muted(ui, "Choose a drop zone or bring an existing save.");
+            ui.label(display("Choose a world to start", 18.));
+            muted(ui, "The server is ready. Players can join after a world loads.");
             ui.horizontal_wrapped(|ui| {
+                if button(ui, true, "Save library") {
+                    self.worlds_tab = WorldsTab::Library;
+                    self.go(Page::Worlds);
+                }
                 if button(ui, true, "Create world") {
                     self.worlds_tab = WorldsTab::Create;
                     self.go(Page::Worlds);
@@ -841,6 +939,50 @@ impl Hub {
                     );
                 }
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod port_layout_tests {
+    use super::*;
+
+    // Reserve space for the real title, milestones and feedback bar. A scroll
+    // container can mask a tall layout, so test the actual unscrolled bounds.
+    #[test]
+    fn compact_start_fits_port_and_lever_before_the_footer() {
+        for (width, height) in [(780., 690.), (640., 480.)] {
+            let ctx = egui::Context::default();
+            theme(&ctx);
+            let mut v = power_preview::preview_view();
+            v.has_saved_server_profile = true;
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let mut hub = Hub::with_worker(Handle {
+                tx,
+                view: std::sync::Arc::new(std::sync::Mutex::new(std::sync::Arc::new(v.clone()))),
+                log: crate::process::Log::default(),
+            });
+            let canvas = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width,height));
+            let mut bottom = 0.;
+            let out = ctx.run(egui::RawInput {screen_rect: Some(canvas), ..Default::default()}, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.add_space(94.);
+                    hub.setup_wizard(ui, &v, true);
+                    // CentralPanel expands its min_rect to the whole viewport.
+                    // The layout cursor, in contrast, advances only over widgets.
+                    bottom = ui.next_widget_position().y - ui.spacing().item_spacing.y;
+                });
+            });
+            assert!(bottom <= height - 40., "{width} x {height}: content ends at {bottom}");
+            for expected in ["Game port", "START", "STOP", "Existing server profile", "Internet"] {
+                let (text, visible) = out.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == expected => Some((t.visual_bounding_rect(), s.clip_rect)),
+                    _ => None,
+                }).unwrap_or_else(|| panic!("{expected} missing at {width} x {height}"));
+                assert!(visible.contains_rect(text) && text.bottom() <= height - 40.,
+                    "{expected} clipped or under the footer at {width} x {height}: {text:?}");
+            }
+            assert!(_rx.try_recv().is_err());
         }
     }
 }

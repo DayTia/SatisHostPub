@@ -23,6 +23,12 @@ try {
  Copy-Item -LiteralPath $native -Destination $uninstaller
  & cargo build --target $target --manifest-path $manifest --release --locked
  if($LASTEXITCODE){throw 'Installer build failed.'}
+ $hubVersion=(Get-Item -LiteralPath $hubPath).VersionInfo.ProductVersion
+ $setupVersion=(Get-Item -LiteralPath $native).VersionInfo.ProductVersion
+ $toolVersion=(Get-Item -LiteralPath $uninstaller).VersionInfo.ProductVersion
+ if(-not $hubVersion -or $hubVersion -ne $setupVersion -or $hubVersion -ne $toolVersion) {
+  throw "App, Setup and Uninstaller must report the same version. Found app=$hubVersion, setup=$setupVersion, uninstaller=$toolVersion."
+ }
  & python (Join-Path $here 'make_setup.py') $hubPath $native $outputPath --uninstaller $uninstaller
  if($LASTEXITCODE){throw 'Packing failed.'}
 } finally {

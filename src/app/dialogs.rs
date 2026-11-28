@@ -211,6 +211,24 @@ fn actions(
 
 impl Hub {
     pub(super) fn dialogs(&mut self, ctx: &egui::Context, v: &View, ready: bool, held: bool) {
+        #[cfg(windows)]
+        if self.tray_notice_open {
+            let ((stay, hide), escape) = self.dialog_focus.sheet(
+                ctx, "Keep running in the tray?", Tone::Working, |ui, first| {
+                    message(ui, "Closing this window hides SatisHost in the Windows notification area. Your server keeps running. Right-click its icon there to open the app or exit.", Some("You can change this in Settings → Interface."));
+                    actions(ui, first, "Keep open", Some(("Hide in tray", true, true)))
+                },
+            );
+            if stay || hide || escape {
+                self.tray_notice_open = false;
+                self.dialog_focus.closed();
+            }
+            if hide && self.hide_in_tray(ctx) {
+                self.tray_notice_seen = true;
+                self.save_tray_flag("tray-notice-seen.json", true);
+            }
+            return;
+        }
         if self.close_blocked {
             let text = if held || v.busy || v.stopping || v.steam_setup.running() {
                 format!(

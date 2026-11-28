@@ -69,99 +69,92 @@ const SETTINGS_GROUPS: [(&str, &[(SettingsTab, &str)]); 3] = [
 impl Hub {
     fn steam_executable(&mut self, ui: &mut Ui, v: &View, ready: bool) {
         let usable = v.steam.as_ref().is_some_and(|exe| exe.file.is_ok());
-        updates::row(
+        updates::steamcmd_cards(
             ui,
             self,
-            |hub, ui, wide| {
-                updates::panel(ui, if wide { 305. } else { 0. }, |ui, top| {
-                    let (label, tone) = match (usable, &v.steam_check) {
-                        (true, Check::Verified) => ("Verified", UpdateTone::Current),
-                        (_, Check::Running) => ("Checking Steam", UpdateTone::Checking),
-                        (_, Check::Failed(_)) => ("Check failed", UpdateTone::Failed),
-                        (true, Check::Unchecked) => ("Not checked", UpdateTone::Neutral),
-                        (false, _) => ("Needs setup", UpdateTone::Available),
-                    };
-                    updates::status_head(ui, "SteamCMD", UpdateGlyph::Wrench, label, tone);
-                    updates::space_to(ui, top, if wide { 60. } else { 50. });
-                    ui.label(display("Selected executable", 14.));
-                    ui.add_space(9.);
-                    let listed = v.steam.as_ref().map(|exe| exe.path.display().to_string());
-                    updates::field(ui, listed.as_deref().unwrap_or("SteamCMD was not found"));
-                    ui.add_space(8.);
-                    if let Some(exe) = &v.steam {
-                        let selection = if v.steam_restore.is_some() {
-                            "Managed Valve copy"
-                        } else if exe.overridden {
-                            "Manually selected"
-                        } else {
-                            "Automatic discovery"
-                        };
-                        match (&exe.file, &v.steam_check) {
-                            (Err(error), _) | (_, Check::Failed(error)) => {
-                                ui.add(egui::Label::new(RichText::new(error).color(RED)).wrap());
-                            }
-                            (_, Check::Verified) => {
-                                muted(ui, format!("{selection} · Steam returned build information."));
-                            }
-                            (_, Check::Running) => muted(ui, "Checking this executable with Steam…"),
-                            (_, Check::Unchecked) => muted(ui, format!("{selection} · Check Steam builds to test it.")),
-                        }
-                    } else if let Check::Failed(error) = &v.steam_check {
-                        ui.add(egui::Label::new(RichText::new(error).color(RED)).wrap());
+            |hub, ui, wide, top| {
+                let (label, tone) = match (usable, &v.steam_check) {
+                    (true, Check::Verified) => ("Verified", UpdateTone::Current),
+                    (_, Check::Running) => ("Checking Steam", UpdateTone::Checking),
+                    (_, Check::Failed(_)) => ("Check failed", UpdateTone::Failed),
+                    (true, Check::Unchecked) => ("Not checked", UpdateTone::Neutral),
+                    (false, _) => ("Needs setup", UpdateTone::Available),
+                };
+                updates::status_head(ui, "SteamCMD", UpdateGlyph::Wrench, label, tone);
+                updates::space_to(ui, top, if wide { 60. } else { 50. });
+                ui.label(display("Selected executable", 14.));
+                ui.add_space(9.);
+                let listed = v.steam.as_ref().map(|exe| exe.path.display().to_string());
+                updates::field(ui, listed.as_deref().unwrap_or("SteamCMD was not found"));
+                ui.add_space(8.);
+                if let Some(exe) = &v.steam {
+                    let selection = if v.steam_restore.is_some() {
+                        "Managed Valve copy"
+                    } else if exe.overridden {
+                        "Manually selected"
                     } else {
-                        muted(ui, "Install SteamCMD or select an existing Windows executable.");
+                        "Automatic discovery"
+                    };
+                    match (&exe.file, &v.steam_check) {
+                        (Err(error), _) | (_, Check::Failed(error)) => {
+                            ui.add(egui::Label::new(RichText::new(error).color(RED)).wrap());
+                        }
+                        (_, Check::Verified) => {
+                            muted(ui, format!("{selection} · Steam returned build information."));
+                        }
+                        (_, Check::Running) => muted(ui, "Checking this executable with Steam…"),
+                        (_, Check::Unchecked) => muted(ui, format!("{selection} · Check Steam builds to test it.")),
                     }
-                    updates::space_to(ui, top, if wide { 196. } else { 178. });
-                    updates::rule(ui);
-                    ui.add_space(18.);
-                    let actions = |ui: &mut Ui| {
-                        if updates::action(ui, "Browse…", None, 104., ready, false, None).clicked()
-                            && let Some(path) = open_dialog("Windows executable", &["exe"])
-                        {
-                            hub.set_steam_path(v, Some(path));
-                        }
-                        if updates::action(ui, "Enter path…", None, 112., ready, false, None).clicked() {
-                            hub.steam_path_edit = Some(listed.unwrap_or_default());
-                        }
-                        let check = |hub: &mut Hub, ui: &mut Ui| {
-                            let enabled = ready && !matches!(v.steam_check, Check::Running);
-                            let title = if usable { "Check Steam builds" } else { "Rescan and check" };
-                            if updates::action(ui, title, None, 174., enabled, true, None).clicked() {
-                                hub.send(Action::CheckSteam);
-                            }
-                        };
-                        if wide { updates::right(ui, 34., |ui| check(hub, ui)); }
-                        else {
-                            if ui.available_size_before_wrap().x < 180. { ui.end_row(); }
-                            check(hub, ui);
+                } else if let Check::Failed(error) = &v.steam_check {
+                    ui.add(egui::Label::new(RichText::new(error).color(RED)).wrap());
+                } else {
+                    muted(ui, "Install SteamCMD or select an existing Windows executable.");
+                }
+                updates::space_to(ui, top, if wide { 196. } else { 178. });
+                updates::rule(ui);
+                ui.add_space(18.);
+                let actions = |ui: &mut Ui| {
+                    if updates::action(ui, "Browse…", None, 104., ready, false, None).clicked()
+                        && let Some(path) = open_dialog("Windows executable", &["exe"])
+                    {
+                        hub.set_steam_path(v, Some(path));
+                    }
+                    if updates::action(ui, "Enter path…", None, 112., ready, false, None).clicked() {
+                        hub.steam_path_edit = Some(listed.unwrap_or_default());
+                    }
+                    let check = |hub: &mut Hub, ui: &mut Ui| {
+                        let enabled = ready && !matches!(v.steam_check, Check::Running);
+                        let title = if usable { "Check Steam builds" } else { "Rescan and check" };
+                        if updates::action(ui, title, None, 174., enabled, true, None).clicked() {
+                            hub.send(Action::CheckSteam);
                         }
                     };
-                    if wide { ui.horizontal(actions); } else { ui.horizontal_wrapped(actions); }
-                    if v.config.steam.is_some() && button(ui, ready, "Use automatic discovery") {
-                        hub.set_steam_path(v, None);
-                    }
-                    if let Some(edit) = &mut hub.steam_path_edit {
-                        singleline(ui, edit, r"C:\path\to\steamcmd.exe");
-                        let path = PathBuf::from(edit.trim());
-                        ui.horizontal_wrapped(|ui| {
-                            if primary(ui, ready && path.is_absolute(), "Use this path") { hub.set_steam_path(v, Some(path)); }
-                            if button(ui, true, "Cancel") { hub.steam_path_edit = None; }
-                        });
-                    }
-                });
+                    if ui.available_size_before_wrap().x < 180. { ui.end_row(); }
+                    check(hub, ui);
+                };
+                ui.horizontal_wrapped(actions);
+                if v.config.steam.is_some() && button(ui, ready, "Use automatic discovery") {
+                    hub.set_steam_path(v, None);
+                }
+                if let Some(edit) = &mut hub.steam_path_edit {
+                    singleline(ui, edit, r"C:\path\to\steamcmd.exe");
+                    let path = PathBuf::from(edit.trim());
+                    ui.horizontal_wrapped(|ui| {
+                        if primary(ui, ready && path.is_absolute(), "Use this path") { hub.set_steam_path(v, Some(path)); }
+                        if button(ui, true, "Cancel") { hub.steam_path_edit = None; }
+                    });
+                }
             },
-            |hub, ui, wide| {
-                updates::panel(ui, if wide { 305. } else { 0. }, |ui, top| {
-                    updates::heading(ui, "Manage SteamCMD", Some(UpdateGlyph::Wrench));
-                    updates::space_to(ui, top, if wide { 60. } else { 47. });
-                    ui.add(egui::Label::new(display("Replace only the Steam tool.", 14.)).wrap());
-                    ui.add_space(8.);
-                    muted(ui, "The game server, worlds and saves are not changed by SteamCMD repair.");
-                    updates::space_to(ui, top, if wide { 196. } else { 105. });
-                    updates::rule(ui);
-                    ui.add_space(18.);
-                    hub.steam_setup(ui, v, ready, usable);
-                });
+            |hub, ui, wide, top| {
+                updates::heading(ui, "Manage SteamCMD", Some(UpdateGlyph::Wrench));
+                updates::space_to(ui, top, if wide { 60. } else { 47. });
+                ui.add(egui::Label::new(display("Replace only the Steam tool.", 14.)).wrap());
+                ui.add_space(8.);
+                muted(ui, "The game server, worlds and saves are not changed by SteamCMD repair.");
+                updates::space_to(ui, top, if wide { 196. } else { 105. });
+                updates::rule(ui);
+                ui.add_space(18.);
+                hub.steam_setup(ui, v, ready, usable);
             },
         );
         ui.add_space(12.);
@@ -205,15 +198,12 @@ impl Hub {
             Status::Review(plan) => {
                 let destination = plan.destination(&self.data_dir);
                 ui.label("Install and select this separate SteamCMD copy?");
-                ui.add(egui::Label::new(mono(destination.display().to_string())).wrap());
+                updates::path_detail(ui, "Install to", &destination);
                 if let Some(path) = &plan.previous_selection {
-                    muted(ui, format!("Current copy stays at {}", path.display()));
+                    updates::path_detail(ui, "Keep current copy at", path);
                 }
                 if let Some(path) = &plan.previous_override {
-                    muted(
-                        ui,
-                        format!("Previous override is restorable at {}", path.display()),
-                    );
+                    updates::path_detail(ui, "Previous override can be restored", path);
                 } else {
                     muted(ui, "Automatic discovery is restorable.");
                 }
@@ -266,7 +256,7 @@ impl Hub {
                 muted(ui, error.advice());
             }
             Status::Ready(path) => {
-                muted(ui, format!("SteamCMD setup complete · {}", path.display()));
+                updates::path_detail(ui, "SteamCMD setup complete", path);
             }
             Status::Idle => {}
         }
@@ -715,6 +705,16 @@ impl Hub {
                             self.set_power_audio(sound);
                         }
                     });
+                    #[cfg(windows)]
+                    {
+                        divider(ui);
+                        let mut close_to_tray = self.close_to_tray;
+                        row(ui, Glyph::Meter, "Close to notification area", "Keep SatisHost running when you close its window. Turn this off to use the normal exit confirmation.", |ui| {
+                            if settings_native::toggle(ui, &mut close_to_tray, "Close to notification area") {
+                                self.set_close_to_tray(close_to_tray);
+                            }
+                        });
+                    }
                     if !short {
                         divider(ui);
                         motion(ui, &mut self.reduced_motion);
@@ -921,7 +921,7 @@ impl Hub {
                 "FG.DSAutoSaveOnDisconnect" => {
                     ("Save when a player disconnects", OptionKind::Toggle)
                 }
-                "FG.AutosaveInterval" => ("Autosave interval in seconds", OptionKind::Seconds),
+                "FG.AutosaveInterval" => ("Autosave interval", OptionKind::AutosaveMinutes),
                 "FG.EnableSeasonalEvents" => ("Enable seasonal events", OptionKind::Toggle),
                 "FG.DisableSeasonalEvents" => ("Disable seasonal events", OptionKind::Toggle),
                 "FG.SendGameplayData" => ("Send gameplay telemetry", OptionKind::Toggle),
@@ -957,8 +957,21 @@ impl Hub {
                             muted(ui, format!("Server value {initial}"));
                         }
                     },
-                    OptionKind::Seconds => {
-                        ui.add(egui::TextEdit::singleline(edit).desired_width(120.0));
+                    OptionKind::AutosaveMinutes => {
+                        let id = ui.make_persistent_id(("autosave-minutes", initial));
+                        let mut draft = ui.data(|d| d.get_temp::<String>(id))
+                            .unwrap_or_else(|| display_autosave_minutes(edit));
+                        if ui.add(egui::TextEdit::singleline(&mut draft)
+                            .desired_width(84.).char_limit(12).hint_text("Minutes")).changed()
+                        {
+                            *edit = autosave_seconds(&draft)
+                                .unwrap_or_else(|| format!("invalid:{draft}"));
+                            ui.data_mut(|d| d.insert_temp(id, draft.clone()));
+                        }
+                        ui.label("min");
+                        if autosave_seconds(&draft).is_none() {
+                            muted(ui, "Enter 0 to 120 minutes.");
+                        }
                     }
                     OptionKind::Weather => {
                         ui.label(display(if current=="0"{"Game default".into()}else{format!("Preset {current}")},15.));
@@ -1055,10 +1068,22 @@ impl Hub {
 
 enum OptionKind {
     Toggle,
-    Seconds,
+    AutosaveMinutes,
     Quality,
     Weather,
     Schedule,
+}
+
+fn display_autosave_minutes(seconds: &str) -> String {
+    seconds.parse::<f64>().ok()
+        .filter(|value| value.is_finite() && (0.0..=7200.0).contains(value))
+        .map(|value| format!("{:.4}", value / 60.0).trim_end_matches('0').trim_end_matches('.').to_owned())
+        .unwrap_or_else(|| seconds.to_owned())
+}
+
+fn autosave_seconds(minutes: &str) -> Option<String> {
+    let value = minutes.trim().replace(',', ".").parse::<f64>().ok()?;
+    (value.is_finite() && (0.0..=120.0).contains(&value)).then(|| (value * 60.0).to_string())
 }
 
 fn display_clock(raw: &str) -> String {
@@ -1096,14 +1121,14 @@ fn parse_bool(value: &str) -> Option<bool> {
 }
 
 #[cfg(windows)]
-fn open_dialog(label: &str, extensions: &[&str]) -> Option<PathBuf> {
+pub(super) fn open_dialog(label: &str, extensions: &[&str]) -> Option<PathBuf> {
     rfd::FileDialog::new()
         .add_filter(label, extensions)
         .pick_file()
 }
 
 #[cfg(not(windows))]
-fn open_dialog(_: &str, _: &[&str]) -> Option<PathBuf> {
+pub(super) fn open_dialog(_: &str, _: &[&str]) -> Option<PathBuf> {
     None
 }
 
@@ -1199,7 +1224,7 @@ fn option_cue(key: &str) -> (settings_native::Glyph, &'static str) {
     match key {
         "FG.NetworkQuality" => (Glyph::Network, "Applies the game's network preset. It can replace custom limits."),
         "FG.DSAutoSaveOnDisconnect" => (Glyph::Saves, "Save the current world when a player disconnects."),
-        "FG.AutosaveInterval" => (Glyph::Clock, "Seconds between automatic saves, up to 7200. Enter 0 to turn them off."),
+        "FG.AutosaveInterval" => (Glyph::Clock, "Minutes between automatic saves, up to 120. Enter 0 to turn them off."),
         "FG.ServerRestartTimeSlot" => (Glyph::Clock, "Enter the server's restart time in HH:MM."),
         "FG.DSAutoPause" => (Glyph::Pause, "Pause simulation when no players are connected."),
         "FG.EnableSeasonalEvents" | "FG.DisableSeasonalEvents" => (Glyph::Seasonal, "Control the game's seasonal in-world activities."),
@@ -1215,7 +1240,7 @@ fn queued_option_name(key: &str) -> &str {
         .iter()
         .find_map(|(candidate, label)| (*candidate == key).then_some(*label))
         .unwrap_or(match key {
-            "FG.AutosaveInterval" => "Autosave interval (seconds)",
+            "FG.AutosaveInterval" => "Autosave interval",
             "FG.ServerRestartTimeSlot" => "Daily restart time",
             "FG.NetworkQuality" => "Network quality",
             _ => key,
@@ -1225,6 +1250,7 @@ fn queued_option_name(key: &str) -> &str {
 fn queued_option_value(key: &str, value: &str) -> String {
     match key {
         "FG.ServerRestartTimeSlot" => display_clock(value),
+        "FG.AutosaveInterval" => format!("{} min", display_autosave_minutes(value)),
         "FG.NetworkQuality" => match value {
             "0" => "Low".into(),
             "1" => "Medium".into(),
@@ -1375,7 +1401,12 @@ impl Hub {
                 .filter(|(key, value)| option_belongs_to(tab, key) && !value.trim().is_empty())
                 .map(|(key, value)| (key.clone(), value.trim().into()))
                 .collect();
-            let validation = if let Some(schedule) = changes.get_mut("FG.ServerRestartTimeSlot") {
+            if let Some(interval) = changes.get_mut("FG.AutosaveInterval") {
+                *interval = autosave_seconds(interval).unwrap_or_else(|| "invalid".into());
+            }
+            let validation = if changes.get("FG.AutosaveInterval").is_some_and(|value| value == "invalid") {
+                Some("Enter an autosave interval from 0 to 120 minutes.".into())
+            } else if let Some(schedule) = changes.get_mut("FG.ServerRestartTimeSlot") {
                 if let Some(minutes) = parse_clock(schedule) {
                     *schedule = minutes.to_string();
                     crate::api::validate_server_option_patch(&changes)

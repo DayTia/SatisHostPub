@@ -211,7 +211,7 @@ pub fn register(dir: &Path, size: u64) -> Result<()> {
     };
     let k = Key(k);
     rw(&k, "DisplayName", OsStr::new("SatisHost"))?;
-    rw(&k, "DisplayVersion", OsStr::new(env!("CARGO_PKG_VERSION")))?;
+    rw(&k, "DisplayVersion", OsStr::new(env!("SATISHOST_VERSION_DISPLAY")))?;
     rw(&k, "Publisher", OsStr::new("DayTia"))?;
     rw(&k, "InstallLocation", dir.as_os_str())?;
     rw(&k, "DisplayIcon", dir.join("SatisHost.exe").as_os_str())?;

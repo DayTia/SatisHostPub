@@ -632,7 +632,7 @@ fn native_controls_operate_a_disposable_pinned_peer() -> anyhow::Result<()> {
         thread::sleep(Duration::from_millis(15));
     }
     wait(&mut screen, "API console", |v| {
-        v.notice == "Diagnostic command submitted"
+        v.notice == "Server accepted the diagnostic command"
     });
     assert!(
         screen
@@ -747,7 +747,12 @@ fn guided_player_access_has_two_choices_and_saves_before_starting() {
         let (stop, start) = rects(&screen);
         let actual_grip = screen.hub.quick.breaker.test_drag.unwrap().0;
         assert!((actual_grip.center().x - stop.x).abs() <= 2. && (start.x - stop.x).abs() <= 2.);
-        assert!((width * 0.5 - start.x).abs() <= 12.);
+        if width < 500. {
+            assert!((width * 0.5 - start.x).abs() <= 12., "stacked lever remains centered");
+        } else {
+            assert!(start.x > width * 0.70 && start.x < width - 28.,
+                "wide Quick Start gives the lever a separate right lane");
+        }
         assert!(stop.y < actual_grip.top() && start.y > actual_grip.bottom());
 
         assert!(!screen.has("Save for next start"));
@@ -875,7 +880,13 @@ fn partial_server_never_shows_power_control_and_signal_history_is_inline_when_re
     screen.change(|v| v.install.state_flags = Some(4));
     assert!(screen.has("Power control"));
     assert!(screen.hub.power.test_drag.is_some());
-    assert!(screen.has("Signal history") && screen.has("Last two minutes"));
+    assert!(screen.has("Signal history") && screen.has("Last 2 min"));
+    screen.click("10 min");
+    assert!(screen.has("Last 10 min"));
+    screen.click("30 min");
+    assert!(screen.has("Last 30 min"));
+    screen.click("2 min");
+    assert!(screen.has("Last 2 min"));
 }
 
 #[test]
@@ -1031,6 +1042,7 @@ fn mod_sources_separate_installed_and_candidate_packages_and_keep_bulk_review() 
     assert!(!screen.has("Candidate") && !screen.has("Enable all"));
     screen.click("From your game");
     assert!(screen.has("Candidate") && screen.has("ClientOnly") && !screen.has("Server package"));
+    assert!(screen.has("Game only") && screen.has("Add to server"));
     screen.click_mods_menu();
     assert!(screen.has("Enable all") && screen.has("Disable all"));
     screen.click("Enable all");
@@ -1264,6 +1276,41 @@ fn passwords_tab_distinguishes_admin_and_player_and_gates_admin_change() {
     assert!(screen.has("New administrator password"));
     assert!(screen.has("Repeat new administrator password"));
     assert!(screen.rx.try_recv().is_err());
+}
+
+#[test]
+fn verified_admin_session_only_asks_for_the_new_password_twice() {
+    let target = crate::process::listeners::Endpoint {
+        instance: crate::process::Instance { pid: 1010, started: 4 },
+        socket: "127.0.0.1:7777".parse().unwrap(),
+    };
+    let mut view = stopped_install();
+    view.link = Link::Connected;
+    view.password_target = Some(target);
+    view.admin_session_until = Some((target, Instant::now() + std::time::Duration::from_secs(60)));
+    let mut screen = Screen::new(view, Vec2::new(1150., 980.));
+    screen.click("Settings");
+    screen.choose_setting("Passwords");
+    screen.click("Change administrator password");
+    assert!(!screen.has("Current administrator password"));
+    assert!(screen.has("New administrator password"));
+    assert!(screen.has("Repeat new administrator password"));
+    screen.click("Cancel change");
+    screen.click("Manage join password");
+    assert!(!screen.has("Existing administrator password"));
+    assert!(screen.has("New player join password"));
+    assert!(screen.has("Repeat new player join password"));
+    *screen.hub.join_password = "players-2026".into();
+    *screen.hub.join_repeat = "players-2026".into();
+    screen.settle();
+    screen.click("Review password change");
+    assert!(screen.rx.try_recv().is_err());
+    screen.click("Set player password");
+    assert!(matches!(
+        screen.rx.try_recv(),
+        Ok(Action::SetJoinPassword { target: endpoint, admin: None, player: Some(player) })
+        if endpoint == target && player.as_str() == "players-2026"
+    ));
 }
 
 #[test]

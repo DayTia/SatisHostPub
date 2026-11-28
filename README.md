@@ -11,14 +11,16 @@
 ## What it does
 
 - **Quick Start:** install or find the dedicated server, choose LAN or Internet, set the admin password and create or import a world.
-- **Server controls:** start, stop and restart the server. See player count, tick rate, service status and live output in one place.
+- **Server controls:** start, stop and restart the server. See player count, tick rate, CPU and RAM graphs, service status and live output in one place.
 - **Worlds and mods:** manage saves and starting areas, and review which compatible server mods are enabled.
 - **Updates and diagnostics:** manage SteamCMD, check game builds, keep local rollback snapshots and export logs.
+
+The public build uses original SatisHost starting-area illustrations. Screenshots show sample data and may differ from the current release.
 
 ## Installation
 
 1. Open [Releases](https://github.com/DayTia/SatisHostPub/releases/latest) and download the Windows x64 Setup executable from **Assets**. GitHub's source ZIP is not the installer.
-2. Run Setup and pick a folder on the drive where you want the server files. For a fresh install, allow **at least 33 GiB free** and an Internet connection. The installer is about **9.1 MiB**; SteamCMD and the dedicated server are downloaded separately. One verified installation used about **14.7 GiB** before saves, mods and backups.
+2. Run Setup and pick a folder on the drive where you want the server files. For a fresh install, allow **at least 33 GiB free** and an Internet connection. The installer is about **9.2 MiB**; SteamCMD and the dedicated server are downloaded separately. One verified installation used about **14.7 GiB** before saves, mods and backups.
 3. Optionally prepare SteamCMD and install the dedicated server during Setup. If you skip those options, open **Quick Start** in SatisHost and install the server there.
 4. In **Quick Start**, select **LAN** or **Internet**. The choice saves automatically. When it is saved, click the power lever or pull it down. Set the admin password in **Secure**, then create or import a save in **World**. The admin password is separate from the player join password.
 
@@ -26,7 +28,7 @@
 | --- | --- |
 | ![SatisHost installer choices](media/installer.png) | ![First-run installer step in SatisHost Quick Start](media/quick-start.png) |
 
-[See the installation progress screen](media/installer-progress.png). To update an installer-managed copy, close the hub and run Setup in the same folder. Keep a backup of worlds before changing installations or opting into a full removal.
+[See the installation progress screen](media/installer-progress.png). To update an installer-managed copy, close the hub, run Setup for the existing folder, and choose **Update**. Setup also offers **Repair** and **Remove** for managed installations. Standard removal preserves the server, settings and worlds. Keep a backup of worlds before changing installations or opting into a full removal.
 
 ## Before you start
 
@@ -57,6 +59,6 @@ To package the app, also install Python 3:
 .\packaging\Build-Setup.ps1 -Hub '.\target\x86_64-pc-windows-msvc\release\satishost.exe' -Output '.\SatisHostSetup.exe' -Test
 ~~~
 
-For the release snapshot, use [source-v0.1.3](https://github.com/DayTia/SatisHostPub/tree/source-v0.1.3) or download **SatisHost-Source-v0.1.3.zip** from the release. The original release tag predates source publication and is unchanged.
+For the exact public release source, use the source archive attached by GitHub to [v0.1.8.03](https://github.com/DayTia/SatisHostPub/releases/tag/v0.1.8.03).
 
 Source is published for inspection and compilation. Third-party components retain their [respective licenses](docs/THIRD_PARTY.md). No separate SatisHost source license has been declared here.

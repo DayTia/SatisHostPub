@@ -29,6 +29,29 @@ pub struct Layout {
     pub desk: PathBuf,
     pub register: bool,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaintenanceAction {
+    Update,
+    Repair,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExistingInstall {
+    pub version: Option<String>,
+    pub update_reason: Option<&'static str>,
+    pub repair_reason: Option<&'static str>,
+    pub intact: bool,
+}
+
+impl ExistingInstall {
+    pub fn reason(&self, action: MaintenanceAction) -> Option<&'static str> {
+        match action {
+            MaintenanceAction::Update => self.update_reason,
+            MaintenanceAction::Repair => self.repair_reason,
+        }
+    }
+}
+
 pub struct Package {
     pub src: PathBuf,
     pub compressed: u64,
@@ -66,7 +89,18 @@ pub fn record_path(dir: &Path) -> PathBuf {
     dir.join(MARK)
 }
 fn read_record(dir: &Path) -> Result<Record> {
-    let r: Record = serde_json::from_slice(&fs::read(record_path(dir))?)?;
+    let path = record_path(dir);
+    let m = fs::symlink_metadata(&path)?;
+    ensure!(
+        m.is_file() && m.file_attributes() & 0x400 == 0 && m.len() <= 16 * 1024,
+        "The SatisHost installation receipt is not a regular file."
+    );
+    let r: Record = serde_json::from_slice(&fs::read(path)?)?;
+    let is_digest = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    ensure!(
+        is_digest(&r.hub_sha256) && is_digest(&r.maintenance_sha256),
+        "The SatisHost installation receipt is invalid."
+    );
     ensure!(
         r.product == ID,
         "This folder is not a managed SatisHost installation."
@@ -88,6 +122,157 @@ fn check_managed(dir: &Path) -> Result<Record> {
     }
     Ok(r)
 }
+type Version = [u16; 4];
+
+fn package_version() -> Version {
+    let mut out = [0; 4];
+    for (part, slot) in env!("SATISHOST_VERSION_DISPLAY").split('.').zip(&mut out) {
+        *slot = part.parse().expect("numeric setup version");
+    }
+    out
+}
+
+fn file_version(path: &Path) -> Option<Version> {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
+    };
+    let wide = shell::wide(path.as_os_str());
+    unsafe {
+        let mut ignored = 0;
+        let bytes = GetFileVersionInfoSizeW(wide.as_ptr(), &mut ignored);
+        if bytes == 0 || bytes > 4 * 1024 * 1024 {
+            return None;
+        }
+        let mut buffer = vec![0u32; (bytes as usize).div_ceil(4)];
+        if GetFileVersionInfoW(wide.as_ptr(), 0, bytes, buffer.as_mut_ptr().cast()) == 0 {
+            return None;
+        }
+        let mut info = null_mut();
+        let mut len = 0;
+        if VerQueryValueW(
+            buffer.as_ptr().cast(),
+            [b'\\' as u16, 0].as_ptr(),
+            &mut info,
+            &mut len,
+        ) == 0
+            || info.is_null()
+            || (len as usize) < std::mem::size_of::<VS_FIXEDFILEINFO>()
+        {
+            return None;
+        }
+        let info = std::ptr::read_unaligned(info.cast::<VS_FIXEDFILEINFO>());
+        (info.dwSignature == 0xfeef04bd).then_some([
+            (info.dwFileVersionMS >> 16) as u16,
+            info.dwFileVersionMS as u16,
+            (info.dwFileVersionLS >> 16) as u16,
+            info.dwFileVersionLS as u16,
+        ])
+    }
+}
+
+fn version_label([major, minor, patch, build]: Version) -> String {
+    if build == 0 {
+        format!("{major}.{minor}.{patch}")
+    } else {
+        format!("{major}.{minor}.{patch}.{build:02}")
+    }
+}
+
+fn ordinary_file(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(m) => {
+            ensure!(
+                m.is_file() && m.file_attributes() & 0x400 == 0,
+                "Refusing a redirected or non-file package component."
+            );
+            Ok(true)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn file_matches(path: &Path, sha: &str) -> Result<bool> {
+    Ok(ordinary_file(path)? && digest(path)? == sha)
+}
+
+fn update_block_reason(
+    same_build: bool,
+    intact: bool,
+    current: Option<Version>,
+    offered: Version,
+) -> Option<&'static str> {
+    if same_build {
+        Some("This build is already installed.")
+    } else if !intact {
+        Some("Repair with the matching installer first.")
+    } else if let Some(v) = current {
+        (v > offered).then_some("This package is older than the installed app.")
+    } else {
+        Some("Setup could not verify the installed version.")
+    }
+}
+
+/// Only the matching package can repair an installation. Updating a different
+/// build requires an intact starting point and forbids an older release.
+pub fn existing_install(pkg: &Package, dir: &Path) -> Result<Option<ExistingInstall>> {
+    safe_dir(dir)?;
+    if !ordinary_file(&record_path(dir))? {
+        return Ok(None);
+    }
+    let rec = read_record(dir)?;
+    let app = dir.join(APP);
+    let uninstaller = dir.join(REMOVE);
+    let app_intact = file_matches(&app, &rec.hub_sha256)?;
+    let tool_intact = file_matches(&uninstaller, &rec.maintenance_sha256)?;
+    let intact = app_intact && tool_intact;
+    let current = app_intact
+        .then(|| file_version(&app))
+        .flatten()
+        .or_else(|| tool_intact.then(|| file_version(&uninstaller)).flatten());
+    let same_build = rec.hub_sha256 == hex_digest(&pkg.sha);
+    let update_reason = update_block_reason(same_build, intact, current, package_version());
+    let repair_reason = (!same_build).then_some("Repair needs the installer for this exact build.");
+    Ok(Some(ExistingInstall {
+        version: current.map(version_label),
+        update_reason,
+        repair_reason,
+        intact,
+    }))
+}
+
+fn verify_maintenance(pkg: &Package, dir: &Path, action: MaintenanceAction) -> Result<()> {
+    let found =
+        existing_install(pkg, dir)?.context("No managed SatisHost installation was found.")?;
+    if let Some(reason) = found.reason(action) {
+        bail!("{reason}");
+    }
+    preflight_idle(dir)
+}
+
+fn retain_damaged_files(dir: &Path) -> Result<Option<PathBuf>> {
+    let rec = read_record(dir)?;
+    let mut changed = Vec::new();
+    for (file, expect) in [(APP, rec.hub_sha256), (REMOVE, rec.maintenance_sha256)] {
+        let path = dir.join(file);
+        if ordinary_file(&path)? && digest(&path)? != expect {
+            changed.push((path, file));
+        }
+    }
+    if changed.is_empty() {
+        return Ok(None);
+    }
+    let backup = tempfile::Builder::new()
+        .prefix("SatisHost repair backup ")
+        .tempdir_in(dir)?;
+    for (path, file) in changed {
+        fs::copy(path, backup.path().join(file))
+            .context("Could not back up the replaced app file.")?;
+    }
+    Ok(Some(backup.keep()))
+}
+
 const PREVIOUS_HUB: &str = "181c4f20c61ff73c152baff0f270eb06169aee2ab4b38ced8a27946fa2ac286a";
 
 const QUICK_ACCESS_HUB: &str = "0367927f17c0b8de31f9ba9a3ce498156253bfac6295684523ca0667a4038ae4";
@@ -159,9 +344,13 @@ fn preflight_idle(dir: &Path) -> Result<()> {
     // A running Windows image cannot be opened for writing. Do not move the
     // first binary only to discover the second one is still mapped/in use.
     for file in [APP, REMOVE] {
+        let path = dir.join(file);
+        if !ordinary_file(&path)? {
+            continue;
+        }
         std::fs::OpenOptions::new()
             .write(true)
-            .open(dir.join(file))
+            .open(path)
             .with_context(|| {
                 format!("Close SatisHost and any other setup windows before changing {file}.")
             })?;
@@ -240,12 +429,31 @@ pub fn install(
     start_menu: bool,
     progress: &mut impl FnMut(f32),
 ) -> Result<Vec<String>> {
+    install_inner(pkg, l, None, desktop, start_menu, progress)
+}
+
+pub fn maintain(
+    pkg: &Package,
+    l: &Layout,
+    action: MaintenanceAction,
+    progress: &mut impl FnMut(f32),
+) -> Result<Vec<String>> {
+    install_inner(pkg, l, Some(action), false, false, progress)
+}
+
+fn install_inner(
+    pkg: &Package,
+    l: &Layout,
+    action: Option<MaintenanceAction>,
+    desktop: bool,
+    start_menu: bool,
+    progress: &mut impl FnMut(f32),
+) -> Result<Vec<String>> {
     safe_dir(&l.dir)?;
-    fs::create_dir_all(&l.dir).context("Could not create the installation folder.")?;
-    if record_path(&l.dir).exists() {
-        check_managed(&l.dir)?;
-        preflight_idle(&l.dir)?;
+    if let Some(action) = action {
+        verify_maintenance(pkg, &l.dir, action)?;
     } else {
+        fs::create_dir_all(&l.dir).context("Could not create the installation folder.")?;
         ensure!(
             fs::read_dir(&l.dir)?.next().is_none() || retained(&l.dir)?,
             "This folder already contains files. Choose an empty SatisHost folder; your server and saves are not an install destination."
@@ -304,6 +512,24 @@ pub fn install(
     };
     let mut mark = NamedTempFile::new_in(&l.dir)?;
     serde_json::to_writer(mark.as_file_mut(), &rec)?;
+    // Recheck immediately before placing anything in case the application or
+    // another installer was opened while we verified the package.
+    let repair_backup = if let Some(action) = action {
+        verify_maintenance(pkg, &l.dir, action)?;
+        if action == MaintenanceAction::Repair {
+            retain_damaged_files(&l.dir)?
+        } else {
+            None
+        }
+    } else {
+        ensure!(
+            !ordinary_file(&record_path(&l.dir))?
+                && !ordinary_file(&l.dir.join(APP))?
+                && !ordinary_file(&l.dir.join(REMOVE))?,
+            "Another SatisHost installation was created while setup was running."
+        );
+        None
+    };
     replace_files(vec![
         (hub, l.dir.join(APP)),
         (tool, l.dir.join(REMOVE)),
@@ -316,15 +542,23 @@ pub fn install(
     {
         warnings.push(format!("Windows Apps registration: {e}"));
     }
-    for (folder, enabled) in [(&l.menu, start_menu), (&l.desk, desktop)] {
-        let result = if enabled {
-            shell::shortcut(folder, &l.dir.join(APP))
-        } else {
-            shell::remove_our_link(folder, &l.dir.join(APP))
-        };
-        if let Err(error) = result {
-            warnings.push(format!("Shortcut: {error}"));
+    if action.is_none() {
+        for (folder, enabled) in [(&l.menu, start_menu), (&l.desk, desktop)] {
+            let result = if enabled {
+                shell::shortcut(folder, &l.dir.join(APP))
+            } else {
+                shell::remove_our_link(folder, &l.dir.join(APP))
+            };
+            if let Err(error) = result {
+                warnings.push(format!("Shortcut: {error}"));
+            }
         }
+    }
+    if let Some(backup) = repair_backup {
+        warnings.push(format!(
+            "Replaced app files were backed up to {}.",
+            backup.display()
+        ));
     }
     progress(1.);
     Ok(warnings)
@@ -418,6 +652,16 @@ pub fn uninstall(
     }
     Ok(warnings)
 }
+/// Creates only a temporary QA state; never use as a production migration.
+pub fn make_different_build_fixture(dir: &Path) -> Result<()> {
+    let mut rec = check_managed(dir)?;
+    let hub = dir.join(APP);
+    fs::write(&hub, b"isolated setup test: previous managed build")?;
+    rec.hub_sha256 = digest(&hub)?;
+    fs::write(record_path(dir), serde_json::to_vec(&rec)?)?;
+    Ok(())
+}
+
 pub fn self_test(exe: &Path) -> Result<String> {
     let tmp = tempfile::Builder::new()
         .prefix("satishost-setup-test-")
@@ -429,6 +673,10 @@ pub fn self_test(exe: &Path) -> Result<String> {
         register: false,
     };
     let p = Package::open(exe)?;
+    ensure!(
+        existing_install(&p, &layout.dir)?.is_none(),
+        "An empty fixture was detected as installed"
+    );
     let mut progress = 0.;
     let w = install(&p, &layout, true, true, &mut |v| progress = v)?;
     ensure!(w.is_empty() && progress == 1., "Install warnings: {w:?}");
@@ -448,30 +696,74 @@ pub fn self_test(exe: &Path) -> Result<String> {
         shell::points_to(&layout.menu.join("SatisHost.lnk"), &layout.dir.join(APP))?,
         "Bad Start link"
     );
-    install(&p, &layout, false, true, &mut |_| {})?;
+    let desk = layout.desk.join("SatisHost.lnk");
+    let menu = layout.menu.join("SatisHost.lnk");
+    let hub = layout.dir.join(APP);
+    shell::remove_our_link(&layout.desk, &hub)?;
     ensure!(
-        !layout.desk.join("SatisHost.lnk").exists() && layout.menu.join("SatisHost.lnk").exists(),
-        "Disabling Desktop should not remove the Start shortcut"
+        !desk.exists() && menu.exists(),
+        "Desktop and Start shortcuts are independent"
     );
-    install(&p, &layout, true, false, &mut |_| {})?;
+    let found = existing_install(&p, &layout.dir)?.context("Managed installation not detected")?;
     ensure!(
-        layout.desk.join("SatisHost.lnk").exists() && !layout.menu.join("SatisHost.lnk").exists(),
-        "Disabling Start should not remove the Desktop shortcut"
+        found.intact && found.update_reason.is_some() && found.repair_reason.is_none(),
+        "An identical build must enter Repair rather than Update"
+    );
+    ensure!(
+        install(&p, &layout, false, false, &mut |_| {}).is_err(),
+        "The fresh-install path allowed a managed reinstallation"
     );
     let other = layout.dir.join("my-world.sav");
+    let state = layout.dir.join("state");
+    let server = layout.dir.join("server");
+    fs::create_dir(&state)?;
+    fs::create_dir(&server)?;
     fs::write(&other, b"untouched")?;
-    install(&p, &layout, true, true, &mut |_| {})?;
-    ensure!(
-        fs::read(&other)? == b"untouched",
-        "User file changed on update"
-    );
-    let original = fs::read(layout.dir.join(APP))?;
-    fs::write(layout.dir.join(APP), b"locally replaced")?;
+    fs::write(state.join("settings.json"), b"fixture config")?;
+    fs::write(server.join("mod.keep"), b"fixture mod")?;
+    fs::write(&hub, b"locally replaced")?;
     ensure!(
         uninstall(&layout, None, None).is_err() && layout.dir.join(REMOVE).is_file(),
         "Modified files must not be removed"
     );
-    fs::write(layout.dir.join(APP), original)?;
+    fs::remove_file(layout.dir.join(REMOVE))?;
+    let found = existing_install(&p, &layout.dir)?.context("Damaged installation not detected")?;
+    ensure!(
+        !found.intact && found.repair_reason.is_none(),
+        "Matching package cannot repair damage"
+    );
+    maintain(&p, &layout, MaintenanceAction::Repair, &mut |_| {})?;
+    check_managed(&layout.dir)?;
+    ensure!(
+        fs::read_dir(&layout.dir)?.flatten().any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("SatisHost repair backup ")
+                && fs::read(entry.path().join(APP)).is_ok_and(|b| b == b"locally replaced")
+        }),
+        "Repair lost the locally changed file"
+    );
+    make_different_build_fixture(&layout.dir)?;
+    let found = existing_install(&p, &layout.dir)?.context("Prior installation not detected")?;
+    ensure!(
+        found.intact && found.update_reason.is_none() && found.repair_reason.is_some(),
+        "This package must Update rather than Repair a different intact build"
+    );
+    ensure!(
+        maintain(&p, &layout, MaintenanceAction::Repair, &mut |_| {}).is_err(),
+        "Repair replaced a different build"
+    );
+    maintain(&p, &layout, MaintenanceAction::Update, &mut |_| {})?;
+    check_managed(&layout.dir)?;
+    ensure!(
+        fs::read(&other)? == b"untouched"
+            && fs::read(state.join("settings.json"))? == b"fixture config"
+            && fs::read(server.join("mod.keep"))? == b"fixture mod"
+            && !desk.exists()
+            && shell::points_to(&menu, &hub)?,
+        "Maintenance changed a save, settings, mod, server, or shortcut"
+    );
     let corrupt = tmp.path().join("corrupt.exe");
     fs::copy(exe, &corrupt)?;
     let corrupt_at = |path: &Path, pos: SeekFrom| -> Result<()> {
@@ -485,11 +777,11 @@ pub fn self_test(exe: &Path) -> Result<String> {
     };
     corrupt_at(
         &corrupt,
-        SeekFrom::End(if p.maintenance.is_some() { -33 } else { -1 }),
+        SeekFrom::Start(p.payload_offset + p.compressed / 2),
     )?;
     let bad = Package::open(&corrupt)?;
     ensure!(
-        install(&bad, &layout, false, false, &mut |_| {}).is_err(),
+        maintain(&bad, &layout, MaintenanceAction::Repair, &mut |_| {}).is_err(),
         "Invalid payload digest accepted"
     );
     check_managed(&layout.dir)?;
@@ -498,7 +790,7 @@ pub fn self_test(exe: &Path) -> Result<String> {
         fs::copy(exe, &bad_tool)?;
         corrupt_at(&bad_tool, SeekFrom::Start(m.offset + m.bytes / 2))?;
         let damaged = Package::open(&bad_tool)?;
-        let reason = install(&damaged, &layout, false, false, &mut |_| {})
+        let reason = maintain(&damaged, &layout, MaintenanceAction::Repair, &mut |_| {})
             .err()
             .context("Corrupted uninstaller payload was accepted")?;
         ensure!(
@@ -523,12 +815,24 @@ pub fn self_test(exe: &Path) -> Result<String> {
     ensure!(
         fs::read(&other)? == b"untouched"
             && !layout.dir.join(APP).exists()
-            && !layout.desk.join("SatisHost.lnk").exists(),
+            && !desk.exists()
+            && !menu.exists(),
         "Uninstall failed to preserve user data or remove owned artifacts"
     );
-    if install(&p, &layout, false, false, &mut |_| {}).is_ok() {
-        bail!("Refused nonempty unmanaged folder test failed.");
-    }
+    let foreign = Layout {
+        dir: tmp.path().join("Unmanaged").join("SatisHost"),
+        menu: tmp.path().join("Unmanaged Start"),
+        desk: tmp.path().join("Unmanaged Desktop"),
+        register: false,
+    };
+    fs::create_dir_all(&foreign.dir)?;
+    let foreign_file = foreign.dir.join("my-world.sav");
+    fs::write(&foreign_file, b"foreign")?;
+    ensure!(
+        install(&p, &foreign, false, false, &mut |_| {}).is_err()
+            && fs::read(&foreign_file)? == b"foreign",
+        "Setup accepted or changed a nonempty unmanaged folder."
+    );
 
     // Exercise the real packaged worker without contacting Steam or touching
     // the profile's legacy server: an incomplete bundled depot must be
@@ -567,7 +871,7 @@ pub fn self_test(exe: &Path) -> Result<String> {
         "Ordinary reinstall discarded retained data."
     );
     Ok(format!(
-        "PASS: extracted and hash-verified {} bytes from {}; {}; Start/Desktop link targets; repair; uninstall; preserved foreign file; refused unmanaged folder; packaged worker used internal state and refused an incomplete depot; ordinary reinstall retained data. No real registry or shortcuts modified.",
+        "PASS: extracted and hash-verified {} bytes from {}; {}; Start/Desktop link targets; detected managed installs, updated a different build, repaired the exact build, recovered missing files and backed up damaged files; preserved worlds, settings, mods and existing shortcuts; uninstall; preserved foreign file; refused unmanaged folder; packaged worker used internal state and refused an incomplete depot; ordinary reinstall retained data. No real registry or shortcuts modified.",
         p.plain,
         p.compressed,
         if p.maintenance.is_some() {
@@ -576,4 +880,38 @@ pub fn self_test(exe: &Path) -> Result<String> {
             "legacy V1 maintenance copy preserved"
         }
     ))
+}
+
+#[cfg(test)]
+mod maintenance_tests {
+    use super::*;
+
+    #[test]
+    fn update_refuses_downgrades_and_unknown_or_damaged_installations() {
+        let v = [0, 1, 6, 0];
+        assert!(update_block_reason(false, true, Some([0, 1, 7, 0]), v).is_some());
+        assert!(update_block_reason(false, false, Some([0, 1, 5, 0]), v).is_some());
+        assert!(update_block_reason(false, true, None, v).is_some());
+        assert!(update_block_reason(true, true, Some(v), v).is_some());
+        assert!(update_block_reason(false, true, Some(v), v).is_none());
+        assert!(update_block_reason(false, true, Some([0, 1, 5, 0]), v).is_none());
+    }
+
+    #[test]
+    fn maintenance_uses_the_fourth_component_and_preserves_its_padding() {
+        assert_eq!(version_label([0, 1, 8, 0]), "0.1.8");
+        assert_eq!(version_label([0, 1, 8, 1]), "0.1.8.01");
+        assert_eq!(version_label([0, 1, 8, 10]), "0.1.8.10");
+        assert!(update_block_reason(false, true, Some([0, 1, 8, 0]), [0, 1, 8, 1]).is_none());
+        assert!(update_block_reason(false, true, Some([0, 1, 8, 10]), [0, 1, 8, 2]).is_some());
+        assert!(update_block_reason(false, true, Some([0, 1, 8, 99]), [0, 1, 9, 0]).is_none());
+    }
+
+    #[test]
+    fn setup_executable_has_expected_version_resource() {
+        assert_eq!(
+            file_version(&std::env::current_exe().unwrap()),
+            Some(package_version())
+        );
+    }
 }

@@ -188,6 +188,7 @@ impl Art {
 const LATCH: f32 = 0.87;
 // Grip center in the 360 × 450 breaker artwork, shared by hit targets and
 // the engraved travel guides. Down is Start; up is Stop.
+const GUIDE_BAND: f32 = 13.0;
 const GRIP_UP_Y: f32 = 128.0;
 const GRIP_DOWN_Y: f32 = 330.0;
 fn target(position: Position) -> f32 {
@@ -208,24 +209,30 @@ fn image_rect(plate: Rect, x: f32, y: f32, w: f32, h: f32) -> Rect {
 }
 
 fn travel_guides(p: &egui::Painter, plate: Rect) {
-    let font = FontId::new((plate.width() * 0.086).clamp(8.5, 9.5), heading_font());
-    for (label, grip_y) in [("STOP", GRIP_UP_Y), ("START", GRIP_DOWN_Y)] {
-        let origin = image_rect(plate, 65.0, grip_y, 0., 0.).min;
-        let end = image_rect(plate, 84.0, grip_y, 0., 0.).min;
-        p.line_segment(
-            [origin, end],
-            Stroke::new(0.65_f32, Color32::from_rgb(153, 143, 129)),
-        );
+    let font = FontId::new(9.5, heading_font());
+    for (label, y, rising) in [
+        ("STOP", plate.top() - GUIDE_BAND * 0.5, true),
+        ("START", plate.bottom() + GUIDE_BAND * 0.5, false),
+    ] {
         let g = p.layout_no_wrap(label.to_owned(), font.clone(), TEXT);
-        let ink_center = g
-            .rows
-            .first()
-            .map_or(g.rect.center().y, |row| row.visuals.mesh_bounds.center().y);
-        let pos = origin - egui::vec2(g.size().x + 2.75, ink_center);
-        // A half-point shadow holds the engraving readable over the plate's
-        // hazard stripes. This painter does not allocate or register widgets.
-        p.galley_with_override_text_color(pos + egui::vec2(0.35, 0.7), g.clone(), BASE);
-        p.galley_with_override_text_color(pos, g, Color32::from_rgb(201, 196, 185));
+        let offset = dashboard_art::optical_for_galley(p, &g);
+        let total = g.size().x + 12.;
+        let left = plate.center().x - total * 0.5;
+        let tint = Color32::from_rgb(198, 191, 180);
+        p.galley_with_override_text_color(
+            Pos2::new(left + 12., y - g.size().y * 0.5 - offset),
+            g,
+            tint,
+        );
+        let dy = if rising { -1. } else { 1. };
+        p.line(
+            vec![
+                Pos2::new(left, y - dy * 1.5),
+                Pos2::new(left + 3.5, y + dy * 2.),
+                Pos2::new(left + 7., y - dy * 1.5),
+            ],
+            Stroke::new(0.85_f32, tint),
+        );
     }
 }
 
@@ -326,7 +333,11 @@ impl Control {
         guided_width: Option<f32>,
     ) -> Option<Gesture> {
         let w = guided_width.unwrap_or_else(|| (ui.available_width() * 0.24).clamp(80.0, 112.0));
-        let (plate, _) = ui.allocate_exact_size(Vec2::new(w, w * 1.25), Sense::hover());
+        // Labels flank the breaker vertically, leaving the status card all
+        // of its width. Guided setup already supplies its own Start/Stop cues.
+        let band = if guided_width.is_none() { GUIDE_BAND } else { 0. };
+        let (slot, _) = ui.allocate_exact_size(Vec2::new(w, w * 1.25 + band * 2.), Sense::hover());
+        let plate = Rect::from_min_size(slot.min + egui::vec2(0., band), Vec2::new(w, w * 1.25));
         let operable = enabled && matches!(position, Position::Off | Position::On);
         let grip_y = if position == Position::Off {
             GRIP_UP_Y
@@ -639,13 +650,14 @@ pub(super) fn push_button(
 mod tests {
     use super::*;
     #[test]
-    fn engraved_guides_are_hairlines_on_the_left_and_do_not_move_the_grip() {
+    fn compact_guides_use_no_extra_width_and_do_not_move_the_grip_relative_to_the_plate() {
         for width in [295., 470., 960.] {
             for position in [Position::Off, Position::On] {
                 let ctx = egui::Context::default();
                 theme(&ctx);
                 let mut control = Control::default();
                 let mut plate = Rect::NOTHING;
+                let mut measured_width = 0.;
                 let frame = ctx.run(
                     egui::RawInput {
                         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 400.))),
@@ -653,13 +665,12 @@ mod tests {
                     },
                     |ctx| {
                         egui::CentralPanel::default().show(ctx, |ui| {
-                            let w = (ui.available_width() * 0.24).clamp(80., 112.);
-                            plate = Rect::from_min_size(ui.cursor().min, egui::vec2(w, w * 1.25));
-                            assert!(
-                                control
-                                    .show_compact(ui, position, true, false, true)
-                                    .is_none()
-                            );
+                            let scope = ui.scope(|ui| {
+                                let w = (ui.available_width() * 0.24).clamp(80., 112.);
+                                plate = Rect::from_min_size(ui.cursor().min + egui::vec2(0., GUIDE_BAND), egui::vec2(w, w * 1.25));
+                                assert!(control.show_compact(ui, position, true, false, true).is_none());
+                            });
+                            measured_width = scope.response.rect.width();
                         });
                     },
                 );
@@ -674,25 +685,18 @@ mod tests {
                 assert!((hitbox.min - legacy.min).length() < 0.8);
                 assert!((hitbox.max - legacy.max).length() < 0.8);
                 assert!((pull_distance - plate.height() * 0.46).abs() < 0.8);
-                for (label, y) in [("STOP", 128.0), ("START", 330.0)] {
-                    let at = image_rect(plate, 65., y, 0., 0.).min;
-                    let until = image_rect(plate, 84., y, 0., 0.).min;
-                    assert!(frame.shapes.iter().any(|s| matches!(&s.shape,
-                        egui::Shape::LineSegment { points, stroke }
-                        if (points[0]-at).length() < 0.8 && (points[1]-until).length() < 0.8
-                                && stroke.width < 1.0)));
-                    let text = frame
-                        .shapes
-                        .iter()
-                        .rev()
-                        .find_map(|s| match &s.shape {
-                            egui::Shape::Text(t) if t.galley.text() == label => {
-                                Some(t.visual_bounding_rect())
-                            }
-                            _ => None,
-                        })
-                        .expect("native label paint");
-                    assert!(text.right() < at.x && (text.center().y - at.y).abs() < 0.75);
+                assert!((measured_width - plate.width()).abs() < 0.8);
+                for (label, y) in [
+                    ("STOP", plate.top() - GUIDE_BAND * 0.5),
+                    ("START", plate.bottom() + GUIDE_BAND * 0.5),
+                ] {
+                    let text = frame.shapes.iter().find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == label => Some(t.visual_bounding_rect()),
+                        _ => None,
+                    }).expect("native label paint");
+                    assert!(text.left() >= plate.left() && text.right() <= plate.right());
+                    assert!((text.center().y - y).abs() < 1.6);
+                    assert!(if label == "STOP" { text.bottom() <= plate.top() } else { text.top() >= plate.bottom() });
                 }
             }
         }

@@ -182,8 +182,10 @@ impl Confirm {
             Action::Stop { external, restart } => {
                 online && *external != v.owned && (restart.is_none() || v.owned)
             }
-            Action::SetJoinPassword { target, .. } | Action::ChangeAdminPassword { target, .. } => {
+            Action::SetJoinPassword { target, admin, .. }
+            | Action::ChangeAdminPassword { target, current: admin, .. } => {
                 online && v.password_target == Some(*target)
+                    && (admin.is_some() || v.has_recent_admin(*target))
             }
             Action::Update { idle: true } => {
                 v.idle_ready && !v.interrupted && pages::steam_usable(v)
@@ -267,6 +269,12 @@ pub struct Hub {
     close_approved: bool,
     #[cfg(windows)]
     tray: Option<tray::Tray>,
+    #[cfg(windows)]
+    close_to_tray: bool,
+    #[cfg(windows)]
+    tray_notice_seen: bool,
+    #[cfg(windows)]
+    tray_notice_open: bool,
     pending: Option<u64>,
     history: telemetry::History,
     quick_setup: Option<bool>,
@@ -291,6 +299,7 @@ pub struct Hub {
     admin_password: admin_password::Draft,
     join_admin: Zeroizing<String>,
     join_password: Zeroizing<String>,
+    join_repeat: Zeroizing<String>,
     join_password_open: bool,
     join_target: Option<crate::process::listeners::Endpoint>,
 
@@ -325,7 +334,47 @@ pub fn restore_existing(data: &std::path::Path) -> bool {
     tray::restore_existing(data)
 }
 
+#[cfg(windows)]
+fn file_bool(data: &std::path::Path, name: &str) -> Option<bool> {
+    std::fs::read(data.join(name)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok())
+}
+
+#[cfg(windows)]
+pub fn close_to_tray_enabled(data: &std::path::Path) -> bool {
+    file_bool(data, "close-to-tray.json").unwrap_or(true)
+}
+
 impl Hub {
+    #[cfg(windows)]
+    fn save_tray_flag(&mut self, name: &str, enabled: bool) -> bool {
+        if self.data_dir.as_os_str().is_empty() {
+            return true;
+        }
+        if let Err(error) = files::validate_managed_storage(&self.data_dir, None)
+            .and_then(|_| files::atomic_json(&self.data_dir.join(name), &enabled))
+        {
+            self.input_error = format!("Cannot save tray preference: {error:#}");
+            return false;
+        }
+        true
+    }
+
+    #[cfg(windows)]
+    fn set_close_to_tray(&mut self, enabled: bool) {
+        if self.save_tray_flag("close-to-tray.json", enabled) {
+            self.close_to_tray = enabled;
+        }
+    }
+
+    #[cfg(windows)]
+    fn hide_in_tray(&self, ctx: &egui::Context) -> bool {
+        let hidden = self.tray.as_ref().is_some_and(tray::Tray::hide);
+        if hidden {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+        hidden
+    }
+
     #[cfg(windows)]
     pub fn attach_tray(
         &mut self,
@@ -357,6 +406,11 @@ impl Hub {
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or(true);
+        #[cfg(windows)]
+        {
+            hub.close_to_tray = close_to_tray_enabled(&data);
+            hub.tray_notice_seen = file_bool(&data, "tray-notice-seen.json").unwrap_or(false);
+        }
         hub.data_dir = data;
         if prepare_steam {
             hub.page = Page::Steam;
@@ -381,6 +435,12 @@ impl Hub {
             close_approved: false,
             #[cfg(windows)]
             tray: None,
+            #[cfg(windows)]
+            close_to_tray: true,
+            #[cfg(windows)]
+            tray_notice_seen: false,
+            #[cfg(windows)]
+            tray_notice_open: false,
             pending: None,
             history: Default::default(),
             quick_setup: None,
@@ -405,6 +465,7 @@ impl Hub {
             admin_password: Default::default(),
             join_admin: Default::default(),
             join_password: Default::default(),
+            join_repeat: Default::default(),
             join_password_open: false,
             join_target: None,
 
@@ -679,22 +740,38 @@ impl Hub {
         if let Some(request) = self.tray.as_ref().and_then(tray::Tray::take_request) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            if request == tray::Request::Exit {
-                self.close_prompt = can_exit;
-                self.close_blocked = !can_exit;
+            match request {
+                tray::Request::Show => {}
+                tray::Request::Logs => self.go(Page::Console),
+                tray::Request::Settings => self.go(Page::Settings),
+                tray::Request::Exit => {
+                    self.tray_notice_open = false;
+                    self.close_prompt = can_exit;
+                    self.close_blocked = !can_exit;
+                }
             }
         }
         if ctx.input(|i| i.viewport().close_requested()) && !self.close_approved {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             #[cfg(windows)]
-            let hidden = self.tray.as_ref().is_some_and(tray::Tray::hide);
+            let handled = if self.close_to_tray && self.tray.as_ref().is_some_and(tray::Tray::available) {
+                if !self.tray_notice_seen {
+                    self.tray_notice_open = true;
+                    self.close_prompt = false;
+                    self.close_blocked = false;
+                    true
+                } else {
+                    self.hide_in_tray(ctx)
+                }
+            } else {
+                false
+            };
             #[cfg(not(windows))]
-            let hidden = false;
-            if hidden {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            let handled = false;
+            if !handled {
+                self.close_prompt = can_exit;
+                self.close_blocked = !can_exit;
             }
-            self.close_prompt = !hidden && can_exit;
-            self.close_blocked = !hidden && !can_exit;
         }
         if v.observed_at.is_some()
             && !dashboard::installation_ready(&v)
@@ -702,9 +779,14 @@ impl Hub {
         {
             self.go(Page::Overview);
         }
-        if !tray_hidden {
-            self.update_quick_lifecycle(ctx, &v);
+        // A tray-hidden hub still receives worker outcomes and builds history,
+        // but its invisible UI must not create new animation repaint requests.
+        // Native tray restore clears the hidden flag before requesting a frame.
+        #[cfg(windows)]
+        if self.tray.as_ref().is_some_and(tray::Tray::is_hidden) {
+            return;
         }
+        self.update_quick_lifecycle(ctx, &v);
         // Headless and single-viewport backends use the same wizard contents, without
         // painting a second interactive dashboard beneath them in the same viewport.
         if self.quick.open && ctx.embed_viewports() {
@@ -715,10 +797,6 @@ impl Hub {
         let working = v.first_installing || held || v.busy || v.stopping || v.steam_setup.running();
         let problem = !self.input_error.is_empty() || v.error;
         let message = feedback_text(&v, held, &self.input_error);
-        // On short windows the Server page shares the available footer width, not
-        // the vertical scroll area. The left status message and right Details
-        // button stay anchored in the same position on every page.
-        let compact_overview = self.page == Page::Overview && ctx.screen_rect().height() < 510.0;
         egui::TopBottomPanel::bottom("feedback")
             .exact_height(42.0)
             .frame(
@@ -727,7 +805,10 @@ impl Hub {
                     .inner_margin(Margin::symmetric(12, 4)),
             )
             .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), 32.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
                     let color = if problem {
                         RED
                     } else if working {
@@ -747,38 +828,15 @@ impl Hub {
                         if dashboard_art::details_button(ui, !self.quick.open) {
                             self.feedback_open = true;
                         }
-                        if compact_overview {
-                            let width = (ui.available_width() * 0.48).clamp(136.0, 280.0);
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(width, 25.0),
-                                egui::Layout::top_down(egui::Align::Min),
-                                |ui| {
-                                    ui.set_width(width);
-                                    cards::status_strip(ui, &v);
-                                },
-                            );
-                        }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             ui.add(
-                                egui::Label::new(RichText::new(message).color(color)).truncate(),
+                                egui::Label::new(RichText::new(message).color(color).size(12.0)).truncate(),
                             )
                             .on_hover_text(message);
                         });
                     });
                 });
             });
-        // Keep progress next to server management; the operation footer below is always
-        // present and never moves its controls when the selected page changes.
-        if self.page == Page::Overview && !compact_overview {
-            egui::TopBottomPanel::bottom("server-lifeline")
-                .resizable(false)
-                .frame(
-                    Frame::new()
-                        .fill(WELL)
-                        .inner_margin(Margin::symmetric(12, 3)),
-                )
-                .show(ctx, |ui| cards::status_strip(ui, &v));
-        }
         let margin = if ctx.screen_rect().width() < 800.0 {
             12
         } else {
@@ -793,26 +851,9 @@ impl Hub {
                 if self.page == Page::Overview || self.quick.open {
                     self.quick_start_launcher(ui, &v);
                 }
-                if v.observed_at.is_some() {
-                    let install = v
-                        .config
-                        .server
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy();
-                    let caption = if self.simulated_power {
-                        install.as_ref()
-                    } else {
-                        v.game
-                            .as_ref()
-                            .map(|g| g.active_session_name.as_str())
-                            .filter(|name| !name.trim().is_empty())
-                            .unwrap_or(&install)
-                    };
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add(egui::Label::new(mono(caption).color(MUTED)).truncate())
-                            .on_hover_text(v.config.server.display().to_string());
-                    });
+                if self.page == Page::Worlds {
+                    self.loaded_world_badge(ui, &v);
+
                 }
             });
             ui.add_space(12.);
@@ -845,9 +886,13 @@ impl Hub {
                     ui.add_space(5.0);
                 });
         });
-        if self.quick.open && !tray_hidden && !self.close_prompt && !self.close_blocked {
+        #[cfg(windows)]
+        let tray_notice_open = self.tray_notice_open;
+        #[cfg(not(windows))]
+        let tray_notice_open = false;
+        if self.quick.open && !tray_hidden && !self.close_prompt && !self.close_blocked && !tray_notice_open {
             self.show_quick_window(ctx, &v, ready, held);
-        } else if !self.quick.open || self.close_prompt || self.close_blocked {
+        } else if !self.quick.open || self.close_prompt || self.close_blocked || tray_notice_open {
             self.dialogs(ctx, &v, ready, held);
         }
     }
@@ -1011,4 +1056,18 @@ fn theme(ctx: &egui::Context) {
         .text_styles
         .insert(egui::TextStyle::Button, FontId::proportional(14.0));
     ctx.set_style(style);
+}
+
+#[cfg(all(test, windows))]
+mod tray_preferences_tests {
+    #[test]
+    fn tray_close_defaults_on_and_honors_a_saved_opt_out() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path();
+        assert!(super::close_to_tray_enabled(path));
+        std::fs::write(path.join("close-to-tray.json"), b"false").unwrap();
+        assert!(!super::close_to_tray_enabled(path));
+        std::fs::write(path.join("close-to-tray.json"), b"invalid").unwrap();
+        assert!(super::close_to_tray_enabled(path));
+    }
 }

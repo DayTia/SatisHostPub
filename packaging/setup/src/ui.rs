@@ -1,5 +1,5 @@
 use crate::{
-    deploy::{self, Layout, Package},
+    deploy::{self, ExistingInstall, Layout, MaintenanceAction, Package},
     launch, shell,
 };
 use anyhow::{Result, ensure};
@@ -43,6 +43,9 @@ const REVIEW_PATHS: usize = 8;
 const BACK: usize = 9;
 const FULL: usize = 10;
 const ACK: usize = 11;
+const UPDATE: usize = 12;
+const REPAIR: usize = 13;
+const MAINT_REMOVE: usize = 14;
 const PURGE_VISUAL_LABEL: &str = "Delete folders";
 const PURGE_ACCESSIBLE_LABEL: &str = "Permanently delete folders";
 
@@ -88,7 +91,7 @@ pub fn error_box(msg: &str) {
         );
     }
 }
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Ready,
     Working,
@@ -103,7 +106,10 @@ enum Msg {
 struct State {
     l: Layout,
     pkg: Option<Package>,
+    existing: Option<ExistingInstall>,
+    maintenance: Option<MaintenanceAction>,
     remove: bool,
+    remove_from_setup: bool,
     phase: Phase,
     desk: bool,
     menu: bool,
@@ -134,8 +140,9 @@ struct State {
     scale: f32,
     last: Instant,
     animate: bool,
+    motion: PageMotion,
 }
-const COUNT: usize = 12;
+const COUNT: usize = 15;
 const LABELS: [&str; COUNT] = [
     "Install SatisHost",
     "Change",
@@ -149,7 +156,168 @@ const LABELS: [&str; COUNT] = [
     "Back",
     "Full cleanup: erase both SatisHost folders",
     "I understand that all files in those folders will be deleted",
+    "Update SatisHost",
+    "Repair SatisHost",
+    "Remove SatisHost",
 ];
+const PAGE_DURATION: Duration = Duration::from_millis(220);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PageScene {
+    phase: Phase,
+    review: bool,
+    remove: bool,
+    maintenance: Option<MaintenanceAction>,
+    existing: bool,
+    server_step: bool,
+}
+
+#[derive(Default)]
+struct PageMotion {
+    scene: Option<PageScene>,
+    started: Option<Instant>,
+    previous: Option<PaintSurface>,
+    drawn: Option<PaintSurface>,
+}
+
+fn page_fraction(elapsed: Duration, animate: bool) -> f32 {
+    if !animate {
+        return 1.;
+    }
+    let t = (elapsed.as_secs_f32() / PAGE_DURATION.as_secs_f32()).clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+
+impl PageMotion {
+    fn value(&self, now: Instant, animate: bool) -> f32 {
+        self.started.map_or(1., |s| {
+            page_fraction(now.saturating_duration_since(s), animate)
+        })
+    }
+
+    fn finish(&mut self) {
+        self.started = None;
+        self.previous = None;
+    }
+}
+
+fn observe_page(s: &mut State, now: Instant) {
+    let scene = PageScene {
+        phase: s.phase,
+        review: s.review,
+        remove: s.remove,
+        maintenance: s.maintenance,
+        existing: s.existing.is_some(),
+        server_step: s.server_step.is_some(),
+    };
+    if s.motion.scene != Some(scene) {
+        let had_scene = s.motion.scene.replace(scene).is_some();
+        s.motion.finish();
+        if s.animate
+            && had_scene
+            && let Some(previous) = s.motion.drawn.take()
+        {
+            s.motion.previous = Some(previous);
+            s.motion.started = Some(now);
+        }
+    }
+}
+
+fn motion_enabled() -> bool {
+    let mut animate: BOOL = 1;
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut animate as *mut BOOL).cast(),
+            0,
+        );
+    }
+    animate != 0
+}
+
+struct PaintSurface {
+    dc: HDC,
+    bitmap: HBITMAP,
+    old: HGDIOBJ,
+    width: i32,
+    height: i32,
+}
+impl PaintSurface {
+    fn new(target: HDC, width: i32, height: i32) -> Option<Self> {
+        let width = width.max(1);
+        let height = height.max(1);
+        unsafe {
+            let dc = CreateCompatibleDC(target);
+            if dc.is_null() {
+                return None;
+            }
+            let bitmap = CreateCompatibleBitmap(target, width, height);
+            if bitmap.is_null() {
+                DeleteDC(dc);
+                return None;
+            }
+            let old = SelectObject(dc, bitmap);
+            if old.is_null() {
+                DeleteObject(bitmap);
+                DeleteDC(dc);
+                return None;
+            }
+            Some(Self {
+                dc,
+                bitmap,
+                old,
+                width,
+                height,
+            })
+        }
+    }
+}
+
+impl Drop for PaintSurface {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            DeleteObject(self.bitmap);
+            DeleteDC(self.dc);
+        }
+    }
+}
+
+fn opacity(alpha: f32) -> BLENDFUNCTION {
+    BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: (alpha.clamp(0., 1.) * 255.).round() as u8,
+        AlphaFormat: 0,
+    }
+}
+
+fn wash_button(c: &Canvas, width: i32, height: i32, fill: C, amount: f32) {
+    if amount <= 0. {
+        return;
+    }
+    if let Some(tile) = PaintSurface::new(c.dc, 1, 1) {
+        let unit = Canvas { dc: tile.dc, s: 1. };
+        unit.fill(0, 0, 1, 1, fill, 0);
+        unsafe {
+            AlphaBlend(
+                c.dc,
+                0,
+                0,
+                c.n(width),
+                c.n(height),
+                tile.dc,
+                0,
+                0,
+                1,
+                1,
+                opacity(amount),
+            );
+        }
+    }
+}
+
 struct Canvas {
     dc: HDC,
     s: f32,
@@ -267,7 +435,7 @@ impl Canvas {
 }
 const SINGLE: u32 = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mark {
     Folder,
     Package,
@@ -278,6 +446,15 @@ enum Mark {
     Close,
     Open,
     Trash,
+    ServicePanel,
+    UpdateLayer,
+    Wrench,
+    PackageUp,
+    Toolbox,
+    Forward,
+    Restore,
+    LaunchApp,
+    Eject,
 }
 
 impl Mark {
@@ -288,7 +465,7 @@ impl Mark {
             Self::Download => art::Glyph::Download,
             Self::Check => art::Glyph::Verified,
             Self::Warning => art::Glyph::Error,
-            Self::Back | Self::Close | Self::Open | Self::Trash => return None,
+            _ => return None,
         })
     }
 }
@@ -357,6 +534,69 @@ fn mark(c: &Canvas, icon: Mark, x: i32, y: i32, color: C) {
             path(&[(-1, 1), (6, -6), (6, 0)]);
             path(&[(6, -6), (0, -6)]);
         }
+        Mark::ServicePanel => {
+            path(&[(-7, -6), (7, -6), (7, 6), (-7, 6), (-7, -6)]);
+            path(&[(-4, -2), (4, -2)]);
+            path(&[(-4, 2), (1, 2)]);
+            c.fill(x + 3, y + 1, 2, 2, color, 0);
+        }
+        Mark::UpdateLayer => {
+            path(&[(-7, 0), (0, 4), (7, 0)]);
+            path(&[(-7, 3), (0, 7), (7, 3)]);
+            path(&[(-4, -3), (0, -7), (4, -3)]);
+            path(&[(0, -7), (0, -1)]);
+        }
+        Mark::Wrench => path(&[
+            (-7, 5),
+            (-4, 7),
+            (2, 1),
+            (4, 1),
+            (7, -2),
+            (7, -6),
+            (3, -3),
+            (1, -5),
+            (4, -8),
+            (0, -8),
+            (-3, -5),
+            (-3, -1),
+            (-7, 5),
+        ]),
+        Mark::PackageUp => {
+            path(&[(-7, -1), (-7, 6), (7, 6), (7, -1)]);
+            path(&[(-4, -3), (0, -7), (4, -3)]);
+            path(&[(0, -7), (0, 2)]);
+        }
+        Mark::Toolbox => {
+            path(&[(-8, -3), (8, -3), (8, 6), (-8, 6), (-8, -3)]);
+            path(&[(-3, -3), (-3, -7), (3, -7), (3, -3)]);
+            path(&[(-8, 0), (-2, 0), (-2, 2), (2, 2), (2, 0), (8, 0)]);
+        }
+        Mark::Forward => {
+            path(&[(-6, 0), (6, 0)]);
+            path(&[(1, -5), (6, 0), (1, 5)]);
+        }
+        Mark::Restore => {
+            path(&[
+                (6, -2),
+                (4, -5),
+                (0, -7),
+                (-4, -5),
+                (-6, -2),
+                (-6, 2),
+                (-3, 6),
+                (2, 6),
+                (5, 3),
+            ]);
+            path(&[(2, -2), (6, -2), (6, -6)]);
+        }
+        Mark::Eject => {
+            c.poly(&[point(-6, 1), point(0, -5), point(6, 1)], color);
+            path(&[(-6, 5), (6, 5)]);
+        }
+        Mark::LaunchApp => {
+            path(&[(-8, -6), (8, -6), (8, 6), (-8, 6), (-8, -6)]);
+            c.poly(&[point(-2, -3), point(4, 0), point(-2, 3)], color);
+        }
         Mark::Trash => {
             path(&[(-6, -4), (6, -4)]);
             path(&[(-4, -4), (-3, 6), (3, 6), (4, -4)]);
@@ -377,19 +617,31 @@ fn icon_title(c: &Canvas, x: i32, y: i32, w: i32, title: &str, icon: Mark, ink: 
     c.text(x + 26, y, w - 26, 26, title, 16, true, TEXT, SINGLE);
 }
 
-fn steps(c: &Canvas, s: &State) {
-    let labels = if s.remove {
+const STEP_LEFT: i32 = 27;
+const STEP_WIDTH: i32 = 144;
+const STEP_GAP: i32 = 10;
+const STEP_TEXT_X: i32 = 32;
+const STEP_TEXT_WIDTH: i32 = STEP_WIDTH - STEP_TEXT_X - 9;
+
+fn step_labels(remove: bool, existing: bool) -> [&'static str; 3] {
+    if remove {
         ["Review", "Removing", "Complete"]
+    } else if existing {
+        ["Choose", "Maintenance", "Complete"]
     } else {
         ["Configure", "Installing", "Complete"]
-    };
+    }
+}
+
+fn steps(c: &Canvas, s: &State) {
+    let labels = step_labels(s.remove, s.existing.is_some());
     let current = match s.phase {
         Phase::Ready => 0,
         Phase::Working | Phase::Error => 1,
         Phase::Done => 2,
     };
     for (i, name) in labels.into_iter().enumerate() {
-        let x = 27 + i as i32 * 121;
+        let x = STEP_LEFT + i as i32 * (STEP_WIDTH + STEP_GAP);
         let active = i == current;
         let finished = i < current;
         let accent = if active && s.phase == Phase::Error {
@@ -408,7 +660,7 @@ fn steps(c: &Canvas, s: &State) {
         } else {
             STEP_OFF
         };
-        c.fill(x, 64, 109, 33, tint, 8);
+        c.fill(x, 64, STEP_WIDTH, 33, tint, 8);
         c.fill(
             x + 8,
             71,
@@ -449,7 +701,17 @@ fn steps(c: &Canvas, s: &State) {
                 SINGLE | DT_CENTER,
             );
         }
-        c.text(x + 32, 64, 73, 33, name, 13, active, accent, SINGLE);
+        c.text(
+            x + STEP_TEXT_X,
+            64,
+            STEP_TEXT_WIDTH,
+            33,
+            name,
+            13,
+            active,
+            accent,
+            SINGLE,
+        );
     }
 }
 
@@ -626,6 +888,10 @@ fn paint(c: &Canvas, s: &State) {
         SINGLE,
     );
     let (title, sub) = match (&s.phase, s.remove) {
+        (Phase::Ready, false) if s.existing.is_some() => (
+            "SatisHost is already installed",
+            "Update, repair or remove the app without touching your server or worlds.",
+        ),
         (Phase::Ready, false) => (
             "Install SatisHost",
             "Set up your Satisfactory server manager.",
@@ -646,6 +912,14 @@ fn paint(c: &Canvas, s: &State) {
         (Phase::Working, false) if s.server_step.is_some() => {
             ("Setting up your server", "SatisHost is already installed.")
         }
+        (Phase::Working, false) if s.maintenance == Some(MaintenanceAction::Update) => (
+            "Updating SatisHost",
+            "Setup is replacing app files. Your server and worlds stay put.",
+        ),
+        (Phase::Working, false) if s.maintenance == Some(MaintenanceAction::Repair) => (
+            "Repairing SatisHost",
+            "Setup is restoring the app files from your installed build.",
+        ),
         (Phase::Working, false) => (
             "Installing SatisHost",
             "Setup is copying the app to your chosen folder.",
@@ -654,9 +928,17 @@ fn paint(c: &Canvas, s: &State) {
             "Removing SatisHost",
             "Setup is removing the files you selected.",
         ),
-        (Phase::Done, false) if s.server => (
+        (Phase::Done, false) if s.server && s.maintenance.is_none() => (
             "Your server is installed",
             "SatisHost and the dedicated server are ready. Open the hub to select a world and start playing.",
+        ),
+        (Phase::Done, false) if s.maintenance == Some(MaintenanceAction::Update) => (
+            "SatisHost is up to date",
+            "Your server, worlds, mods and settings were kept.",
+        ),
+        (Phase::Done, false) if s.maintenance == Some(MaintenanceAction::Repair) => (
+            "SatisHost is repaired",
+            "The app files were restored. Your server, worlds, mods and settings were kept.",
         ),
         (Phase::Done, false) => (
             "SatisHost is installed",
@@ -673,12 +955,33 @@ fn paint(c: &Canvas, s: &State) {
         ),
     };
     steps(c, s);
+    let title_mark = if !s.remove && s.existing.is_some() {
+        match (s.phase, s.maintenance) {
+            (Phase::Ready, _) => Some(Mark::ServicePanel),
+            (Phase::Working, Some(MaintenanceAction::Update)) => Some(Mark::PackageUp),
+            (Phase::Working, Some(MaintenanceAction::Repair)) => Some(Mark::Toolbox),
+            (Phase::Done, _) => Some(Mark::Check),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let Some(icon) = title_mark {
+        c.fill(27, 111, 32, 32, mix(CARD, HOT, 0.09), 9);
+        mark(c, icon, 43, 127, HOT);
+    }
     let centered = s.review || s.phase == Phase::Error;
     let alignment = if centered { DT_CENTER } else { 0 };
     c.text(
-        27,
+        if title_mark.is_some() { 69 } else { 27 },
         103,
-        if centered { 666 } else { 467 },
+        if centered {
+            666
+        } else if title_mark.is_some() {
+            425
+        } else {
+            467
+        },
         48,
         title,
         32,
@@ -735,6 +1038,100 @@ fn paint(c: &Canvas, s: &State) {
                 DT_WORDBREAK,
             );
         }
+    } else if s.phase == Phase::Ready
+        && !s.remove
+        && let Some(existing) = &s.existing
+    {
+        c.fill(26, 223, 668, 68, CARD, 12);
+        let version = existing.version.as_deref().unwrap_or("unknown");
+        icon_title(
+            c,
+            42,
+            229,
+            634,
+            &format!(
+                "Installed: {version}     |     This package: {}",
+                env!("SATISHOST_VERSION_DISPLAY")
+            ),
+            Mark::Folder,
+            HOT,
+        );
+        c.text(
+            68,
+            256,
+            607,
+            23,
+            &friendly_dir(&s.l.dir),
+            14,
+            false,
+            MUTED,
+            SINGLE,
+        );
+        for (x, action, title, icon, description) in [
+            (
+                26,
+                Some(MaintenanceAction::Update),
+                "Update",
+                Mark::UpdateLayer,
+                "Switch to the app build in this package.",
+            ),
+            (
+                253,
+                Some(MaintenanceAction::Repair),
+                "Repair",
+                Mark::Wrench,
+                "Restore missing or damaged app files.",
+            ),
+            (
+                480,
+                None,
+                "Remove",
+                Mark::Trash,
+                "Uninstall the app and its shortcuts. Your server stays.",
+            ),
+        ] {
+            c.fill(x, 305, 214, 149, CARD, 12);
+            icon_title(
+                c,
+                x + 13,
+                313,
+                190,
+                title,
+                icon,
+                if action.is_none() { DANGER } else { HOT },
+            );
+            let reason = match action {
+                Some(action) => existing.reason(action),
+                None if !existing.intact => Some("Repair the app first to verify its files."),
+                None => None,
+            };
+            c.text(
+                x + 14,
+                343,
+                184,
+                55,
+                reason.unwrap_or(description),
+                14,
+                false,
+                MUTED,
+                DT_WORDBREAK,
+            );
+        }
+        c.text(
+            31,
+            460,
+            657,
+            32,
+            if existing.intact {
+                "Your worlds, mods, settings and shortcuts stay as they are."
+            } else {
+                "Some app files are missing or damaged. Server data is not affected."
+            },
+            15,
+            false,
+            MUTED,
+            DT_WORDBREAK,
+        );
     } else if s.phase == Phase::Ready {
         c.fill(26, 223, 668, 68, CARD, 12);
         let label = if s.remove {
@@ -897,6 +1294,8 @@ fn paint(c: &Canvas, s: &State) {
             "The reviewed SatisHost folders have been removed."
         } else if s.remove {
             "You can close this window."
+        } else if s.maintenance.is_some() {
+            "Open SatisHost below or use your existing shortcut."
         } else if s.menu && s.desk {
             "Open SatisHost below or use the new desktop or Start menu shortcut."
         } else if s.menu {
@@ -925,7 +1324,7 @@ fn paint(c: &Canvas, s: &State) {
         334,
         40,
         match &s.phase {
-            _ if s.review => "",
+            _ if s.review || (s.remove_from_setup && s.remove && s.phase == Phase::Ready) => "",
             Phase::Ready => "For this Windows account",
             Phase::Working => "Keep this window open",
             Phase::Done => "",
@@ -956,6 +1355,9 @@ fn positions() -> [Bounds; COUNT] {
         (29, FOOTER + 14, 107, 44),  // Return without removing
         (35, 396, 648, 40),          // Full cleanup choice
         (35, 459, 648, 36),          // Destructive acknowledgment
+        (39, 402, 188, 38),          // Update installed app
+        (266, 402, 188, 38),         // Repair installed app
+        (493, 402, 188, 38),         // Remove installed app
     ]
 }
 fn button_bounds(ix: usize, review: bool, centered: bool) -> Bounds {
@@ -1002,6 +1404,14 @@ fn main_label(s: &State) -> &'static str {
         (Phase::Error, _) => "Back to setup",
     }
 }
+fn maintenance_button(ix: usize) -> Option<MaintenanceAction> {
+    match ix {
+        UPDATE => Some(MaintenanceAction::Update),
+        REPAIR => Some(MaintenanceAction::Repair),
+        _ => None,
+    }
+}
+
 fn toggle(s: &State, ix: usize) -> Option<bool> {
     match ix {
         2 => Some(s.desk),
@@ -1115,9 +1525,20 @@ unsafe fn button_draw(item: &DRAWITEMSTRUCT, s: &State) {
             if active { TEXT } else { MUTED },
         );
     } else {
-        let accent = ix == 0 && active && !(s.remove && s.phase == Phase::Done);
+        let accent = active
+            && (maintenance_button(ix).is_some()
+                || ix == MAINT_REMOVE
+                || ix == 0 && !(s.remove && s.phase == Phase::Done));
+        let danger =
+            destructive || ix == MAINT_REMOVE || (ix == 0 && s.remove && s.phase == Phase::Ready);
         let base = if accent {
-            if destructive { DANGER } else { HOT }
+            if danger {
+                DANGER
+            } else if ix == REPAIR {
+                BLUE
+            } else {
+                HOT
+            }
         } else if !enabled {
             CARD
         } else {
@@ -1131,8 +1552,10 @@ unsafe fn button_draw(item: &DRAWITEMSTRUCT, s: &State) {
             mix(
                 mix(
                     base,
-                    if accent && destructive {
+                    if accent && danger {
                         (255, 164, 148)
+                    } else if accent && ix == REPAIR {
+                        (166, 214, 233)
                     } else if accent {
                         HOVER
                     } else {
@@ -1146,6 +1569,10 @@ unsafe fn button_draw(item: &DRAWITEMSTRUCT, s: &State) {
             9,
         );
         let icon = match ix {
+            0 if s.phase == Phase::Working && s.remove => Some(Mark::Trash),
+            0 if s.phase == Phase::Working && s.maintenance == Some(MaintenanceAction::Repair) => {
+                Some(Mark::Restore)
+            }
             0 if s.phase == Phase::Working => Some(Mark::Download),
             0 if s.phase == Phase::Ready && s.remove => Some(if destructive {
                 Mark::Trash
@@ -1153,8 +1580,11 @@ unsafe fn button_draw(item: &DRAWITEMSTRUCT, s: &State) {
                 Mark::Package
             }),
             0 if s.phase == Phase::Ready => Some(Mark::Download),
-            0 if s.phase == Phase::Done && !s.remove => Some(Mark::Open),
+            0 if s.phase == Phase::Done && !s.remove => Some(Mark::LaunchApp),
             1 => Some(Mark::Folder),
+            UPDATE => Some(Mark::Forward),
+            REPAIR => Some(Mark::Restore),
+            MAINT_REMOVE => Some(Mark::Eject),
             BACK => Some(Mark::Back),
             _ => None,
         };
@@ -1184,29 +1614,54 @@ unsafe fn button_draw(item: &DRAWITEMSTRUCT, s: &State) {
             SINGLE | if icon.is_none() { DT_CENTER } else { 0 },
         );
     }
+    if ix != 4 {
+        let fill = if ix == 0 || ix == BACK {
+            RAIL
+        } else if ix == ACK {
+            BG
+        } else {
+            CARD
+        };
+        wash_button(
+            &c,
+            w,
+            h,
+            fill,
+            (1. - s.motion.value(Instant::now(), s.animate)) * 0.58,
+        );
+    }
     if item.itemState & 0x10 != 0 && item.itemState & 0x200 == 0 {
         c.fill(2, (h - 12) / 2, 3, 12, if ix == 0 { BG } else { BLUE }, 1);
     }
 }
 unsafe fn sync(hwnd: HWND, s: &mut State) {
+    observe_page(s, Instant::now());
     unsafe {
         arrange_buttons(s);
         for (i, b) in s.buttons.iter().enumerate() {
             let visible = match i {
-                0 | 4 => true,
+                0 => !(s.phase == Phase::Ready && !s.remove && s.existing.is_some()),
+                4 => true,
+                UPDATE | REPAIR | MAINT_REMOVE => {
+                    s.phase == Phase::Ready && !s.remove && s.existing.is_some()
+                }
                 REVIEW_PATHS => s.phase == Phase::Ready && s.review,
                 ACK => s.phase == Phase::Ready && s.review && s.purge_selected,
-                1 => {
-                    s.phase == Phase::Ready && !s.remove && !deploy::record_path(&s.l.dir).exists()
-                }
+                1 => s.phase == Phase::Ready && !s.remove && s.existing.is_none(),
                 7 | FULL => s.phase == Phase::Ready && s.remove && !s.review,
-                BACK => s.phase == Phase::Ready && s.review,
-                _ => s.phase == Phase::Ready && !s.remove,
+                BACK => s.phase == Phase::Ready && (s.review || (s.remove_from_setup && s.remove)),
+                _ => s.phase == Phase::Ready && !s.remove && s.existing.is_none(),
             };
+            let maintenance_allowed = s.existing.as_ref().is_some_and(|existing| {
+                maintenance_button(i).is_some_and(|action| existing.reason(action).is_none())
+            });
             ShowWindow(*b, if visible { SW_SHOW } else { SW_HIDE });
             EnableWindow(
                 *b,
                 (s.phase != Phase::Working
+                    && (maintenance_button(i).is_none() || maintenance_allowed)
+                    && (i != MAINT_REMOVE
+                        || s.existing.as_ref().is_some_and(|existing| existing.intact))
                     && !(i == 3 && s.server)
                     && (i != 7 || s.can_cleanup)
                     && (i != FULL || s.purge.is_some())
@@ -1455,12 +1910,74 @@ fn review_description(s: &State) -> std::ffi::OsString {
     message
 }
 
+fn action_package<T>(remove: bool, package: Option<T>) -> Option<T> {
+    if remove { None } else { package }
+}
+
+fn removal_inventory(
+    l: &Layout,
+    recovery: bool,
+) -> (bool, String, Option<crate::cleanup::Inventory>, Vec<String>) {
+    if recovery {
+        return (
+            false,
+            "Only the reviewed SatisHost folders are eligible in recovery mode.".into(),
+            None,
+            Vec::new(),
+        );
+    }
+    if !l.register {
+        return (false, "No eligible managed components found. External installs and saved worlds stay on this PC.".into(), None, Vec::new());
+    }
+    let Ok(items) = crate::cleanup::inspect(&l.dir) else {
+        return (false, "Component ownership could not be verified. Only the app and its shortcuts will be removed.".into(), None, Vec::new());
+    };
+    let mut parts = Vec::new();
+    let mut targets = Vec::new();
+    if !items.servers.is_empty() {
+        parts.push("dedicated server files");
+        for server in &items.servers {
+            targets.push(format!("Dedicated server files in {}", server.display()));
+        }
+    }
+    if items.steamcmd {
+        parts.push("SteamCMD");
+        targets.push("SteamCMD installed by SatisHost in its managed tools folder.".into());
+    }
+    if items.cache {
+        parts.push("download cache");
+        targets.push("Verified download cache belonging to SatisHost.".into());
+    }
+    let can_cleanup = !parts.is_empty();
+    let hint = if can_cleanup {
+        format!(
+            "Found: {}. Saved worlds, backups and external installations stay on this PC.",
+            parts.join(", ")
+        )
+    } else {
+        "No eligible managed components found. External installs and saved worlds stay on this PC."
+            .into()
+    };
+    (can_cleanup, hint, Some(items), targets)
+}
+
 unsafe fn command(hwnd: HWND, s: &mut State, i: usize) {
     unsafe {
         if s.phase == Phase::Working {
             return;
         }
         let mut focus_back = false;
+        let requested = maintenance_button(i);
+        if let Some(action) = requested
+            && (s.remove
+                || s.phase != Phase::Ready
+                || !s
+                    .existing
+                    .as_ref()
+                    .is_some_and(|existing| existing.reason(action).is_none()))
+        {
+            return;
+        }
         match i {
             4 => {
                 DestroyWindow(hwnd);
@@ -1469,6 +1986,16 @@ unsafe fn command(hwnd: HWND, s: &mut State, i: usize) {
             1 => {
                 if let Ok(Some(p)) = shell::select_parent() {
                     s.l.dir = p;
+                    if let Some(pkg) = &s.pkg {
+                        match deploy::existing_install(pkg, &s.l.dir) {
+                            Ok(existing) => s.existing = existing,
+                            Err(e) => {
+                                s.existing = None;
+                                s.phase = Phase::Error;
+                                s.note = format!("{e:#}");
+                            }
+                        }
+                    }
                 }
             }
             2 => s.desk = !s.desk,
@@ -1487,7 +2014,53 @@ unsafe fn command(hwnd: HWND, s: &mut State, i: usize) {
                 s.review = false;
                 s.acknowledged = false;
             }
-            0 => match s.phase {
+            BACK if s.remove_from_setup && s.remove && s.phase == Phase::Ready => {
+                s.remove = false;
+                s.remove_from_setup = false;
+                s.cleanup = false;
+                s.purge_selected = false;
+                s.acknowledged = false;
+            }
+            MAINT_REMOVE if !s.remove && s.phase == Phase::Ready => {
+                if s.existing.as_ref().is_none_or(|existing| !existing.intact) {
+                    return;
+                }
+                let verified = s
+                    .pkg
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("This setup package is unavailable."))
+                    .and_then(|p| deploy::existing_install(p, &s.l.dir))
+                    .and_then(|existing| {
+                        ensure!(
+                            existing.is_some_and(|existing| existing.intact),
+                            "The installed files changed. Repair the app before removing it."
+                        );
+                        Ok(())
+                    });
+                if let Err(error) = verified {
+                    s.phase = Phase::Error;
+                    s.note = format!("{error:#}");
+                } else {
+                    s.remove = true;
+                    s.remove_from_setup = true;
+                    s.maintenance = None;
+                    s.cleanup = false;
+                    s.purge_selected = false;
+                    s.acknowledged = false;
+                    let (can_cleanup, cleanup_hint, inventory, targets) =
+                        removal_inventory(&s.l, false);
+                    s.can_cleanup = can_cleanup;
+                    s.cleanup_hint = cleanup_hint;
+                    s.inventory = inventory;
+                    s.targets = targets;
+                    s.purge = if s.l.register {
+                        crate::cleanup::review_purge(&s.l.dir).ok()
+                    } else {
+                        None
+                    };
+                }
+            }
+            0 | UPDATE | REPAIR => match s.phase {
                 Phase::Ready if s.remove && (s.cleanup || s.purge_selected) && !s.review => {
                     s.review = true;
                     s.acknowledged = false;
@@ -1497,15 +2070,22 @@ unsafe fn command(hwnd: HWND, s: &mut State, i: usize) {
                 }
                 Phase::Ready if s.remove && s.purge_selected && !s.acknowledged => return,
                 Phase::Ready => {
+                    if !s.remove && s.existing.is_some() && requested.is_none() {
+                        return;
+                    }
                     s.review = false;
+                    s.maintenance = requested;
                     let l = Layout {
                         dir: s.l.dir.clone(),
                         menu: s.l.menu.clone(),
                         desk: s.l.desk.clone(),
                         register: s.l.register,
                     };
-                    let src = s.pkg.as_ref().map(|p| p.src.clone());
-                    let (desk, menu, server) = (s.desk, s.menu, s.server);
+                    // Keep the package for Back, but the confirmed removal page
+                    // must dispatch the managed uninstaller, never the installer.
+                    let src = action_package(s.remove, s.pkg.as_ref().map(|p| p.src.clone()));
+                    let (desk, menu, server) =
+                        (s.desk, s.menu, !s.remove && s.server && requested.is_none());
                     let inventory = s.inventory.as_ref().filter(|_| s.cleanup).cloned();
                     let purge = s
                         .purge
@@ -1534,9 +2114,14 @@ unsafe fn command(hwnd: HWND, s: &mut State, i: usize) {
                         }
                         let outcome = match src {
                             Some(path) => Package::open(&path).and_then(|p| {
-                                deploy::install(&p, &l, desk, menu, &mut |value| {
+                                let mut progress = |value| {
                                     let _ = tx.send(Msg::Progress(value));
-                                })
+                                };
+                                if let Some(action) = requested {
+                                    deploy::maintain(&p, &l, action, &mut progress)
+                                } else {
+                                    deploy::install(&p, &l, desk, menu, &mut progress)
+                                }
                             }),
                             None => deploy::uninstall(&l, inventory.as_ref(), purge.as_ref()),
                         };
@@ -1554,7 +2139,11 @@ unsafe fn command(hwnd: HWND, s: &mut State, i: usize) {
                 }
                 Phase::Done => {
                     if !s.remove
-                        && let Err(e) = launch(&s.l.dir, s.prep && !s.server, false)
+                        && let Err(e) = launch(
+                            &s.l.dir,
+                            s.maintenance.is_none() && s.prep && !s.server,
+                            false,
+                        )
                     {
                         s.note = e.to_string();
                         s.phase = Phase::Error;
@@ -1576,6 +2165,18 @@ unsafe fn command(hwnd: HWND, s: &mut State, i: usize) {
                     if s.pkg.is_none() && !s.remove {
                         DestroyWindow(hwnd);
                         return;
+                    }
+                    if !s.remove
+                        && let Some(pkg) = &s.pkg
+                    {
+                        match deploy::existing_install(pkg, &s.l.dir) {
+                            Ok(existing) => s.existing = existing,
+                            Err(e) => {
+                                s.note = format!("{e:#}");
+                                sync(hwnd, s);
+                                return;
+                            }
+                        }
                     }
                     s.phase = Phase::Ready;
                     s.note.clear();
@@ -1707,6 +2308,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 }
                 0
             }
+            WM_SETTINGCHANGE => {
+                s.animate = motion_enabled();
+                if !s.animate {
+                    s.motion.finish();
+                }
+                sync(hwnd, s);
+                0
+            }
             WM_TIMER => {
                 let now = Instant::now();
                 let t = if s.animate {
@@ -1780,6 +2389,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                     }
                     sync(hwnd, s);
                     if s.prep
+                        && s.maintenance.is_none()
                         && !s.server
                         && s.phase == Phase::Done
                         && !s.remove
@@ -1794,9 +2404,21 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                         }
                     }
                 }
+                observe_page(s, Instant::now());
                 if s.phase == Phase::Working {
                     s.visual += (s.progress - s.visual) * t;
                     InvalidateRect(hwnd, null(), 0);
+                }
+                if s.motion.started.is_some() {
+                    if s.motion.value(Instant::now(), s.animate) >= 1. {
+                        s.motion.finish();
+                    }
+                    InvalidateRect(hwnd, null(), 0);
+                    for (i, b) in s.buttons.iter().copied().enumerate() {
+                        if i != 4 && i != REVIEW_PATHS && IsWindowVisible(b) != 0 {
+                            InvalidateRect(b, null(), 0);
+                        }
+                    }
                 }
                 0
             }
@@ -1817,18 +2439,46 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 let dc = BeginPaint(hwnd, &mut ps);
                 let mut r: RECT = zeroed();
                 GetClientRect(hwnd, &mut r);
-                let mem = CreateCompatibleDC(dc);
-                let bmp = CreateCompatibleBitmap(dc, r.right.max(1), r.bottom.max(1));
-                let old = SelectObject(mem, bmp as _);
-                let cv = Canvas {
-                    dc: mem,
-                    s: s.scale,
-                };
-                paint(&cv, s);
-                BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, SRCCOPY);
-                SelectObject(mem, old);
-                DeleteObject(bmp as _);
-                DeleteDC(mem);
+                if let Some(frame) = PaintSurface::new(dc, r.right, r.bottom) {
+                    let cv = Canvas {
+                        dc: frame.dc,
+                        s: s.scale,
+                    };
+                    paint(&cv, s);
+                    let alpha = 1. - s.motion.value(Instant::now(), s.animate);
+                    // The window bar (and its close control) stays still; only the
+                    // actual previous content page is blended into the new one.
+                    if alpha > 0.
+                        && let Some(previous) = &s.motion.previous
+                        && previous.width == frame.width
+                        && previous.height == frame.height
+                    {
+                        let y = cv.n(52).min(frame.height);
+                        let height = frame.height - y;
+                        if height > 0 {
+                            AlphaBlend(
+                                frame.dc,
+                                0,
+                                y,
+                                frame.width,
+                                height,
+                                previous.dc,
+                                0,
+                                y,
+                                previous.width,
+                                height,
+                                opacity(alpha),
+                            );
+                        }
+                    }
+                    BitBlt(dc, 0, 0, r.right, r.bottom, frame.dc, 0, 0, SRCCOPY);
+                    // Store the frame actually displayed. If Working finishes
+                    // during its animation, Done blends from the visible frame.
+                    s.motion.drawn = Some(frame);
+                } else {
+                    paint(&Canvas { dc, s: s.scale }, s);
+                    s.motion.drawn = None;
+                }
                 EndPaint(hwnd, &ps);
                 0
             }
@@ -1853,41 +2503,22 @@ pub fn run(l: Layout, pkg: Option<Package>, remove: bool, error: Option<String>)
         wc.lpszClassName = class.as_ptr();
         wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
         RegisterClassW(&wc);
-        let existing = deploy::record_path(&l.dir).is_file();
+        let existing = if let Some(package) = &pkg {
+            deploy::existing_install(package, &l.dir)?
+        } else {
+            None
+        };
         let selected = |folder: &std::path::Path| {
-            !existing
+            existing.is_none()
                 || shell::points_to(&folder.join("SatisHost.lnk"), &l.dir.join("SatisHost.exe"))
                     .unwrap_or(false)
         };
         let (desk, menu) = (selected(&l.desk), selected(&l.menu));
         let recovery_only = remove && deploy::recovery_only(&l)?;
-        let mut targets = Vec::new();
-        let mut inventory = None;
-        let (can_cleanup, cleanup_hint) = if recovery_only {
-            (
-                false,
-                "Only the reviewed SatisHost folders are eligible in recovery mode.".into(),
-            )
-        } else if remove && l.register {
-            match crate::cleanup::inspect(&l.dir) {
-                Ok(items) => {
-                    let mut parts = Vec::new();
-                    if !items.servers.is_empty() { parts.push("dedicated server files"); }
-                    if items.steamcmd { parts.push("SteamCMD"); }
-                    if items.cache { parts.push("download cache"); }
-                    for server in &items.servers {
-                        targets.push(format!("Dedicated server files in {}", server.display()));
-                    }
-                    if items.steamcmd { targets.push("SteamCMD installed by SatisHost in its managed tools folder.".to_owned()); }
-                    if items.cache { targets.push("Verified download cache belonging to SatisHost.".to_owned()); }
-                    inventory = Some(items);
-                    if parts.is_empty() { (false, "No eligible managed components found. External installs and saved worlds stay on this PC.".into()) }
-                    else { (true, format!("Found: {}. Saved worlds, backups and external installations stay on this PC.", parts.join(", "))) }
-                }
-                Err(_) => (false, "Component ownership could not be verified. Only the app and its shortcuts will be removed.".into())
-            }
+        let (can_cleanup, cleanup_hint, inventory, targets) = if remove {
+            removal_inventory(&l, recovery_only)
         } else {
-            (false, "No eligible managed components found. External installs and saved worlds stay on this PC.".into())
+            (false, String::new(), None, Vec::new())
         };
         let purge = if remove && l.register {
             crate::cleanup::review_purge(&l.dir).ok()
@@ -1904,17 +2535,13 @@ pub fn run(l: Layout, pkg: Option<Package>, remove: bool, error: Option<String>)
         } else {
             None
         };
-        let mut animate: BOOL = 1;
-        SystemParametersInfoW(
-            SPI_GETCLIENTAREAANIMATION,
-            0,
-            (&mut animate as *mut BOOL).cast(),
-            0,
-        );
         let mut s = Box::new(std::cell::RefCell::new(State {
             l,
             pkg,
+            existing,
+            maintenance: None,
             remove,
+            remove_from_setup: false,
             phase: if error.is_some() {
                 Phase::Error
             } else {
@@ -1954,7 +2581,8 @@ pub fn run(l: Layout, pkg: Option<Package>, remove: bool, error: Option<String>)
             started: Instant::now(),
             scale: 1.,
             last: Instant::now(),
-            animate: animate != 0,
+            animate: motion_enabled(),
+            motion: PageMotion::default(),
         }));
         let sc = GetDpiForSystem() as f32 / 96.;
         let mut area: RECT = zeroed();
@@ -1983,7 +2611,12 @@ pub fn run(l: Layout, pkg: Option<Package>, remove: bool, error: Option<String>)
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             if msg.message == WM_KEYDOWN && msg.wParam == 27 {
-                if s.borrow().review {
+                let go_back = {
+                    let view = s.borrow();
+                    view.review
+                        || (view.remove_from_setup && view.remove && view.phase == Phase::Ready)
+                };
+                if go_back {
                     SendMessageW(wnd, WM_COMMAND, (100 + BACK) as _, 0);
                 } else {
                     SendMessageW(wnd, WM_CLOSE, 0, 0);
@@ -2141,6 +2774,79 @@ mod layout_tests {
             }
             DeleteDC(dc);
         }
+    }
+
+    #[test]
+    fn maintenance_steps_and_all_three_actions_fit() {
+        assert!(STEP_LEFT + 3 * STEP_WIDTH + 2 * STEP_GAP < 512);
+        let (x1, y, w, h) = positions()[UPDATE];
+        let (x2, y2, w2, h2) = positions()[REPAIR];
+        let (x3, y3, w3, h3) = positions()[MAINT_REMOVE];
+        assert_eq!((y, w, h), (y2, w2, h2));
+        assert_eq!((y, w, h), (y3, w3, h3));
+        assert!(x1 + w < x2 && x2 + w2 < x3 && x3 + w3 <= WIDTH - 26);
+        unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            assert!(!dc.is_null());
+            for s in [0.58, 0.8, 1., 1.25, 1.5, 2.] {
+                let c = Canvas { dc, s };
+                let font = CreateFontW(
+                    -c.n(13),
+                    0,
+                    0,
+                    0,
+                    600,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET as _,
+                    0,
+                    0,
+                    CLEARTYPE_QUALITY as _,
+                    0,
+                    ww("Segoe UI").as_ptr(),
+                );
+                assert!(!font.is_null());
+                let old = SelectObject(dc, font);
+                for (remove, existing) in [(false, false), (false, true), (true, false)] {
+                    for label in step_labels(remove, existing) {
+                        let label_wide = ww(label);
+                        let mut ink: RECT = zeroed();
+                        DrawTextW(
+                            dc,
+                            label_wide.as_ptr(),
+                            (label_wide.len() - 1) as i32,
+                            &mut ink,
+                            DT_CALCRECT | DT_NOPREFIX | DT_SINGLELINE,
+                        );
+                        assert!(
+                            ink.right - ink.left + c.n(4) <= c.n(STEP_TEXT_WIDTH),
+                            "Step {label:?} clipped at scale {s}"
+                        );
+                    }
+                }
+                SelectObject(dc, old);
+                DeleteObject(font);
+            }
+            DeleteDC(dc);
+        }
+    }
+
+    #[test]
+    fn real_page_transition_eases_but_reduced_motion_is_immediate() {
+        let at = |n| page_fraction(Duration::from_millis(n), true);
+        assert_eq!((at(0), at(110), at(220), at(500)), (0., 0.5, 1., 1.));
+        assert!(0. < at(40) && at(40) < at(100) && at(100) < at(140) && at(140) < 1.);
+        assert_eq!(page_fraction(Duration::ZERO, false), 1.);
+    }
+
+    #[test]
+    fn removing_from_setup_does_not_use_the_retained_install_payload() {
+        assert_eq!(action_package(true, Some("retained for Back")), None);
+        assert_eq!(
+            action_package(false, Some("update payload")),
+            Some("update payload")
+        );
     }
 
     #[test]

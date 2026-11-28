@@ -177,15 +177,48 @@ impl Processes {
     }
 }
 
-pub struct ProcessScan(System);
+#[derive(Debug, Clone, Copy)]
+pub struct ResourceUse {
+    pub cpu_percent: Option<f32>,
+    pub working_set_bytes: u64,
+}
+
+pub struct ProcessScan(System, Vec<Instance>);
 
 impl Default for ProcessScan {
     fn default() -> Self {
-        Self(System::new())
+        Self(System::new(), Vec::new())
     }
 }
 
 impl ProcessScan {
+    pub fn resource_use(&mut self, processes: &Processes) -> Option<ResourceUse> {
+        if processes.inaccessible || !processes.is_single_server_tree() {
+            self.1.clear();
+            return None;
+        }
+        let instances = processes.exact.iter().map(|seen| seen.instance).collect::<Vec<_>>();
+        let pids = instances.iter().map(|id| sysinfo::Pid::from_u32(id.pid)).collect::<Vec<_>>();
+        self.0.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&pids),
+            false,
+            ProcessRefreshKind::nothing().with_cpu().with_memory(),
+        );
+        let warmed_up = self.1 == instances;
+        self.1 = instances.clone();
+        let (mut cpu, mut bytes) = (0.0_f32, 0_u64);
+        for (id, pid) in instances.iter().zip(pids) {
+            let sample = self.0.process(pid).filter(|sample| id.started != 0 && sample.start_time() == id.started)?;
+            cpu += sample.cpu_usage();
+            bytes = bytes.saturating_add(sample.memory());
+        }
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        Some(ResourceUse {
+            cpu_percent: (warmed_up && cpu.is_finite()).then_some((cpu / cores as f32).clamp(0., 100.)),
+            working_set_bytes: bytes,
+        })
+    }
+
     pub fn scan(&mut self, root: &Path) -> Processes {
         self.0.refresh_processes_specifics(
             ProcessesToUpdate::All,

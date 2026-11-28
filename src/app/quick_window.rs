@@ -196,20 +196,34 @@ impl Hub {
                         else if bad { ("Needs attention", RED, Icon::Warning) }
                         else if waiting { ("Working", ORANGE, Icon::Wait) }
                         else { ("Status", MUTED, Icon::Info) };
-                    fixed_row(ui, 30., |ui| {
-                        ui.set_height(30.);
-                        icon.show(ui, ink, 15.);
-                        ui.label(RichText::new(label).color(ink).size(12.));
-                        // A long server error should not resize the wizard or displace a button.
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if !departing && (bad || waiting || !v.notice.is_empty())
-                                && button(ui, true, "Details") {
-                                self.feedback_open = true;
-                            }
-                            ui.add(egui::Label::new(RichText::new(feedback).color(MUTED).size(12.))
-                                .truncate()).on_hover_text(feedback);
-                        });
-                    });
+                    let show_details = !departing && (bad || waiting || !v.notice.is_empty());
+                    // Footer text and Details have permanently reserved regions.
+                    // Saving LAN/Internet must not re-anchor the message from its
+                    // right edge or move any controls as the worker responds.
+                    let (rack, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.), egui::Sense::hover());
+                    let left_width = (rack.width() * 0.30).min(124.);
+                    let right_width = (rack.width() * 0.22).min(76.);
+                    let status = egui::Rect::from_min_size(rack.min, egui::vec2(left_width, rack.height()));
+                    let mut status_ui = ui.new_child(egui::UiBuilder::new().id_salt("guided-status-caption")
+                        .max_rect(status).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                    icon.show(&mut status_ui, ink, 15.);
+                    status_ui.add(egui::Label::new(RichText::new(label).color(ink).size(12.)).truncate());
+
+                    let message = egui::Rect::from_min_max(rack.left_top() + egui::vec2(left_width, 0.),
+                        rack.right_bottom() - egui::vec2(right_width + 5., 0.));
+                    let mut message_ui = ui.new_child(egui::UiBuilder::new().id_salt("guided-status-text")
+                        .max_rect(message).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                    message_ui.add(egui::Label::new(RichText::new(feedback).color(MUTED).size(12.)).truncate())
+                        .on_hover_text(feedback);
+
+                    if show_details {
+                        let details = egui::Rect::from_min_max(rack.right_top() - egui::vec2(right_width, 0.), rack.right_bottom());
+                        let mut details_ui = ui.new_child(egui::UiBuilder::new().id_salt("guided-status-details")
+                            .max_rect(details).layout(egui::Layout::right_to_left(egui::Align::Center)));
+                        if button(&mut details_ui, true, "Details") {
+                            self.feedback_open = true;
+                        }
+                    }
                 });
             egui::TopBottomPanel::top("guided-milestones")
                 .frame(Frame::new().fill(BASE).inner_margin(Margin::symmetric(16, 6)))
@@ -304,6 +318,61 @@ mod departure_tests {
         output.shapes.iter().any(|item| {
             matches!(&item.shape, egui::Shape::Text(t) if t.galley.text() == text)
         })
+    }
+
+    #[test]
+    fn saving_player_access_does_not_shift_quick_start_footer_or_controls() {
+        let (tx, rx) = mpsc::channel();
+        let v = power_preview::preview_view();
+        let view = Arc::new(Mutex::new(Arc::new(v)));
+        let mut hub = Hub::with_worker(Handle {
+            tx, view: view.clone(), log: crate::process::Log::default(),
+        });
+        hub.open_quick_window();
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        let _ = frame(&mut hub, &ctx, 1.0);
+        let ready = frame(&mut hub, &ctx, 1.1);
+        hub.pending = Some(view.lock().unwrap().completed);
+        let waiting = frame(&mut hub, &ctx, 1.2);
+        {
+            let mut state = view.lock().unwrap();
+            let v = Arc::make_mut(&mut state);
+            v.completed += 1;
+            v.notice = "Player access saved".into();
+        }
+        let saved = frame(&mut hub, &ctx, 1.4);
+
+        let at = |out: &egui::FullOutput, label: &str| out.shapes.iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos),
+                _ => None,
+            }).unwrap_or_else(|| panic!("missing {label}"));
+        // Identify the message by its stable footer lane, not the copy a
+        // particular worker state returns (or the ellipsis on smaller windows).
+        let footer_message = |out: &egui::FullOutput, status: &str| {
+            let status = at(out, status);
+            out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if (t.pos.y - status.y).abs() < 1.
+                    && t.pos.x > status.x + 50. && t.galley.text() != "Details" =>
+                    Some((t.pos, t.galley.text().to_owned())),
+                _ => None,
+            }).min_by(|(a, _), (b, _)| a.x.total_cmp(&b.x))
+                .expect("feedback must be visible beside the footer status")
+        };
+        let (initial_at, initial_text) = footer_message(&ready, "Status");
+        let (saving_at, saving_text) = footer_message(&waiting, "Working");
+        let (saved_at, saved_text) = footer_message(&saved, "Status");
+        assert_ne!(initial_text, saving_text, "pending state must report different feedback");
+        assert_eq!(saved_text, "Player access saved");
+        assert_eq!(initial_at, saving_at);
+        assert_eq!(initial_at, saved_at);
+        assert_eq!(at(&waiting, "Details"), at(&saved, "Details"));
+        for label in ["Game port", "START", "STOP", "Pull down to start. Click or Enter also works."] {
+            assert_eq!(at(&ready, label), at(&waiting, label), "{label}");
+            assert_eq!(at(&ready, label), at(&saved, label), "{label}");
+        }
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

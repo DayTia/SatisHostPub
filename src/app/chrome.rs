@@ -413,7 +413,7 @@ const DWMNCRP_DISABLED: u32 = 1;
 const DWMWA_BORDER_COLOR: u32 = 34;
 const DWMWA_COLOR_NONE: u32 = 0xffff_fffe;
 
-fn apply_compositor_frame(hwnd: HWND) {
+pub(super) fn apply_compositor_frame(hwnd: HWND) {
     // Non-client rendering is disabled only for this custom-painted window;
     // this does not turn off desktop composition. BorderColor explicitly opts
     // out of the Windows 11 focus/accent outline, independent of system theme.

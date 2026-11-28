@@ -63,7 +63,7 @@ fn run() -> Result<()> {
     }
     if args
         .first()
-        .is_some_and(|s| s == "--qa-ui" || s == "--qa-remove-ui")
+        .is_some_and(|s| s == "--qa-ui" || s == "--qa-remove-ui" || s == "--qa-maintain-ui")
     {
         let tmp = tempfile::Builder::new()
             .prefix("satishost-isolated-ui-")
@@ -88,6 +88,14 @@ fn run() -> Result<()> {
                 fs::write(l.dir.join("manual-notes.txt"), b"QA only")?;
             }
             return ui::run(l, None, true, None);
+        }
+        if args[0] == "--qa-maintain-ui" {
+            deploy::install(&pkg, &l, true, true, &mut |_| {})?;
+            if args.get(1).is_some_and(|arg| arg == "--qa-update-fixture") {
+                deploy::make_different_build_fixture(&l.dir)?;
+            } else if args.get(1).is_some_and(|arg| arg == "--qa-damaged-fixture") {
+                fs::remove_file(l.dir.join("SatisHost.exe"))?;
+            }
         }
         return ui::run(l, Some(pkg), false, None);
     }

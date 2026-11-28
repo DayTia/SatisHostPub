@@ -54,30 +54,54 @@ struct Check {
     icon: Glyph,
 }
 
-const CHECKS: [Check; 4] = [
+const CHECKS: [Check; 8] = [
     Check {
         label: "Frame rate",
         detail: "Engine frame rate",
-        action: "stat fps",
+        action: crate::api::DIAGNOSTIC_COMMANDS[0],
         icon: Glyph::FrameRate,
     },
     Check {
         label: "Frame timing",
         detail: "CPU and frame times",
-        action: "stat unit",
+        action: crate::api::DIAGNOSTIC_COMMANDS[1],
         icon: Glyph::FrameTiming,
     },
     Check {
         label: "Network",
         detail: "Network statistics",
-        action: "stat net",
+        action: crate::api::DIAGNOSTIC_COMMANDS[2],
         icon: Glyph::Network,
     },
     Check {
         label: "Clear statistics",
         detail: "Hide engine stat overlays",
-        action: "stat none",
+        action: crate::api::DIAGNOSTIC_COMMANDS[3],
         icon: Glyph::Activity,
+    },
+    Check {
+        label: "Level streaming",
+        detail: "Loaded level statistics",
+        action: crate::api::DIAGNOSTIC_COMMANDS[4],
+        icon: Glyph::Diagnostics,
+    },
+    Check {
+        label: "Gameplay ticks",
+        detail: "Engine gameplay timings",
+        action: crate::api::DIAGNOSTIC_COMMANDS[5],
+        icon: Glyph::FrameTiming,
+    },
+    Check {
+        label: "Engine memory",
+        detail: "Unreal subsystem memory",
+        action: crate::api::DIAGNOSTIC_COMMANDS[6],
+        icon: Glyph::Diagnostics,
+    },
+    Check {
+        label: "Engine stat help",
+        detail: "List supported engine stat groups",
+        action: crate::api::DIAGNOSTIC_COMMANDS[7],
+        icon: Glyph::Output,
     },
 ];
 
@@ -99,7 +123,7 @@ fn source(line: &LogLine) -> (usize, &str) {
         s if s.starts_with("SERVER") || s == "GAME LOG" => (1, SOURCES[1]),
         s if s.starts_with("STEAM") => (2, SOURCES[2]),
         "HUB" => (3, SOURCES[3]),
-        "API CONSOLE" => (4, SOURCES[4]),
+        "API COMMAND" | "API CONSOLE" | "API REJECTED" => (4, SOURCES[4]),
         s => (0, s),
     }
 }
@@ -128,22 +152,22 @@ fn activity_text(lines: &[LogLine], rows: &[usize]) -> String {
 }
 
 fn diagnostic_result(lines: &[LogLine]) -> Option<(usize, Vec<&str>)> {
-    // The worker echoes the selected, allowlisted action before any text it receives.
-    // Discard preceding runs and interleaved game/Steam/Hub lines.
-    let (start, check) = lines.iter().enumerate().rev().find_map(|(index, line)| {
-        if source(line).0 != 4 {
-            return None;
-        }
-        CHECKS
-            .iter()
-            .position(|entry| entry.action == line.text)
-            .map(|check| (index, check))
-    })?;
+    // The worker records a separate dispatch marker. Command output may itself
+    // contain a preset string (e.g. from 'stat help'); it is not another command.
+    let (start, marker) = lines
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, line)| matches!(line.source, "API COMMAND" | "API REJECTED"))?;
+    if marker.source == "API REJECTED" {
+        return None;
+    }
+    let check = CHECKS.iter().position(|entry| entry.action == marker.text)?;
     Some((
         check,
         lines[start + 1..]
             .iter()
-            .filter(|line| source(line).0 == 4)
+            .filter(|line| line.source == "API CONSOLE")
             .map(|line| line.text.as_str())
             .collect(),
     ))
@@ -186,7 +210,8 @@ fn sample_result(check: usize) -> Vec<&'static str> {
             "Render thread: 2.9 ms",
         ],
         2 => vec!["In: 16.4 KiB/s", "Out: 19.3 KiB/s", "Round trip: 26 ms"],
-        _ => vec!["Engine stat overlays cleared."],
+        3 => vec!["Engine stat overlays cleared."],
+        _ => vec![],
     }
 }
 
@@ -910,6 +935,8 @@ impl Hub {
             });
         }
         let mut selected = self.console_command.min(CHECKS.len() - 1);
+        let draft_key = key.with("diagnostic-command-draft");
+        let mut draft = ui.data(|d| d.get_temp::<String>(draft_key)).unwrap_or_default();
         card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 title_with(ui, Some(Glyph::Diagnostics), "Built-in checks");
@@ -923,7 +950,7 @@ impl Hub {
                     ui.label(RichText::new(status).size(12.).strong().color(color));
                 });
             });
-            ui.label(RichText::new("Choose a check, then read its output below. These checks require a connected server API.").size(13.).color(MUTED));
+            ui.label(RichText::new("Run a diagnostic through the connected game server. A dedicated-server build may reject engine checks or return no text.").size(13.).color(MUTED));
             ui.add_space(8.);
             let start = ui.available_width();
             let columns = if start >= 760. {
@@ -933,7 +960,7 @@ impl Hub {
             } else {
                 1
             };
-            for (i, row) in CHECKS.chunks(columns).enumerate() {
+            for (i, row) in CHECKS[..4].chunks(columns).enumerate() {
                 ui.horizontal(|ui| {
                     let width = (start - ui.spacing().item_spacing.x * (columns - 1) as f32)
                         / columns as f32;
@@ -941,15 +968,50 @@ impl Hub {
                         let idx = i * columns + j;
                         if check_tile(ui, check, selected == idx, width) {
                             selected = idx;
+                            draft.clear();
                         }
                     }
                 });
             }
-            self.console_command = selected;
-            ui.add_space(11.);
+            egui::CollapsingHeader::new("Console command list")
+                .id_salt(key.with("command-list"))
+                .show(ui, |ui| {
+                    for (idx, check) in CHECKS.iter().enumerate() {
+                        if ui.selectable_label(selected == idx, format!("{}  -  {}", check.action, check.label))
+                            .on_hover_text(check.detail)
+                            .clicked()
+                        {
+                            selected = idx;
+                            draft.clear();
+                        }
+                    }
+                    muted(ui, "For backups, shutdown and API credentials, use their dedicated controls.");
+                });
+            let command_pending = matches!(status, Some(RunStatus::Pending { .. }));
+            let transport_ready = online && ready && !v.busy && !v.stopping
+                && (preview || (self.pending.is_none() && !command_pending));
+            let mut submit = false;
+            ui.horizontal_wrapped(|ui| {
+                let field = ui.add(egui::TextEdit::singleline(&mut draft)
+                    .id(draft_key)
+                    .hint_text("Command, e.g. stat levels")
+                    .char_limit(64)
+                    .desired_width(ui.available_width().min(280.)));
+                submit = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            });
+            let command = if draft.trim().is_empty() {
+                Some(selected)
+            } else {
+                crate::api::diagnostic_index(&draft)
+            };
+            if command.is_none() {
+                ui.label(RichText::new("Choose an exact command from the list.").size(12.).color(ORANGE));
+            }
+            self.console_command = command.unwrap_or(selected);
+            ui.add_space(7.);
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new(format!("Selected check: {}", CHECKS[selected].label))
+                    RichText::new(format!("Selected check: {}", CHECKS[command.unwrap_or(selected)].label))
                         .size(12.)
                         .color(MUTED),
                 );
@@ -959,19 +1021,20 @@ impl Hub {
                         "Run diagnostic",
                         ButtonStyle::Accent,
                         Some(Glyph::Run),
-                        online && ready,
+                        transport_ready && command.is_some(),
                     )
-                    .clicked()
+                    .clicked() || (submit && transport_ready)
                     {
+                        let Some(check) = command else { return; };
                         if preview {
-                            ui.data_mut(|d| d.insert_temp(key.with("preview-result"), selected));
+                            ui.data_mut(|d| d.insert_temp(key.with("preview-result"), check));
                         } else {
-                            self.send(Action::Console(CHECKS[selected].action.into()));
+                            self.send(Action::Console(CHECKS[check].action.into()));
                             let next = self.pending.map_or(
-                                RunStatus::Failed { check: selected },
+                                RunStatus::Failed { check },
                                 |completed| RunStatus::Pending {
                                     completed,
-                                    check: selected,
+                                    check,
                                 },
                             );
                             status = Some(next);
@@ -980,6 +1043,10 @@ impl Hub {
                     }
                 });
             });
+            ui.data_mut(|d| d.insert_temp(draft_key, draft));
+            if online && !transport_ready && !command_pending && !preview {
+                muted(ui, "Wait for the current server operation to finish before running a diagnostic.");
+            }
             if !online && !preview {
                 if button(ui, true, "Open connection settings") {
                     self.settings_tab = SettingsTab::Connection;
@@ -1171,6 +1238,10 @@ mod log_panel_tests {
             offline.link = Link::Offline;
             tap(&mut hub, &offline, "Run diagnostic");
             assert!(rx.try_recv().is_err());
+            hub.pending = Some(0);
+            tap(&mut hub, &view, "Run diagnostic");
+            assert!(rx.try_recv().is_err(), "a different pending action must not receive a diagnostic");
+            hub.pending = None;
             tap(&mut hub, &view, "Run diagnostic");
             assert!(matches!(rx.try_recv(), Ok(Action::Console(cmd)) if cmd == "stat unit"));
             let mut failed = view;
@@ -1217,19 +1288,22 @@ mod log_panel_tests {
     #[test]
     fn diagnostics_only_include_text_of_latest_check() {
         let log = crate::process::Log::default();
-        log.add("API CONSOLE", "stat fps");
+        log.add("API COMMAND", "stat fps");
         log.add("API CONSOLE", "previous value");
-        log.add("API CONSOLE", "stat net");
+        log.add("API COMMAND", "stat net");
         log.add("SERVER", "not diagnostic data");
         log.add("API CONSOLE", "Output: 44 ms");
+        log.add("API CONSOLE", "stat levels");
         let entries = log.recent(1800);
         assert_eq!(
             diagnostic_result(&entries),
-            Some((2, vec!["Output: 44 ms"]))
+            Some((2, vec!["Output: 44 ms", "stat levels"]))
         );
         assert_eq!(metric("Output: 44 ms"), Some(("Output", "44 ms")));
         assert_eq!(metric("Warning: a long command result"), None);
-        log.add("API CONSOLE", "stat none");
+        log.add("API COMMAND", "stat none");
         assert_eq!(diagnostic_result(&log.recent(1800)), Some((3, vec![])));
+        log.add("API REJECTED", "stat fps");
+        assert!(diagnostic_result(&log.recent(1800)).is_none());
     }
 }

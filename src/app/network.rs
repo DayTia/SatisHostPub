@@ -665,22 +665,25 @@ impl Hub {
                 &view.local_ipv4,
                 cfg.effective_bind(),
             );
-            ui.add_space(11.);
+            ui.add_space(4.);
             if local.is_empty() {
                 muted(ui, "No matching local TCP and UDP listeners verified.");
             }
             for ip in local {
-                overview_address(ui, SocketAddrV4::new(ip, cfg.port).to_string());
+                let scope = if mode == AccessMode::ThisPc { "THIS PC" } else { "LOCAL NETWORK" };
+                overview_address(ui, scope, SocketAddrV4::new(ip, cfg.port).to_string());
             }
             if mode != AccessMode::Internet {
                 return;
             }
             ui.add_space(6.);
-            ui.label(display("Internet", 15.));
+            if !view.router_status.as_ref().is_some_and(|r| matches!(forwarding::wan_address(r.wan, cfg.port), Wan::Public(_))) {
+                ui.label(RichText::new("Internet access").size(13.).color(super::TEXT));
+            }
             let router = view.router_status.as_ref();
             match forwarding::wan_address(router.and_then(|status| status.wan), cfg.port) {
                 Wan::Public(address) => {
-                    overview_address(ui, address.to_string());
+                    overview_address(ui, "INTERNET", address.to_string());
                     muted(
                         ui,
                         "Reported by your router. Test joining from another network to confirm access.",
@@ -839,11 +842,17 @@ impl Hub {
         super::dashboard::card(ui, |ui| {
             ui.label(display("Router forwarding", 17.0));
             let routable = ready && view.owned && matches!(view.link, super::Link::Connected);
+            if let Some(issue) = &view.router_issue {
+                ui.add(egui::Label::new(RichText::new(issue).color(ORANGE)).wrap());
+            }
             if let Some(status) = &view.router_status {
                 muted(
                     ui,
                     format!("Router {} · this PC {}", status.router, status.local),
                 );
+                if let Some(wan) = status.wan {
+                    muted(ui, format!("Router WAN address: {wan}. This is not an Internet reachability test."));
+                }
                 for (port, rule) in &status.ports {
                     let detail = match rule {
                         Rule::Available => "Not forwarded",
@@ -1099,52 +1108,79 @@ fn show_player_status(ui: &mut Ui, view: &View) {
     );
 }
 
-fn overview_address(ui: &mut Ui, address: String) {
+fn overview_address(ui: &mut Ui, scope: &'static str, address: String) {
     use super::{Frame, MUTED, Margin, TEXT};
     Frame::new()
-        .fill(egui::Color32::from_gray(43))
+        .fill(super::WELL)
         .corner_radius(8)
         .inner_margin(Margin::symmetric(9, 2))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                let mut copy = false;
-                let (rect, response) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), 32.),
-                    egui::Sense::click(),
+                let (rect, row) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 42.),
+                    egui::Sense::hover(),
                 );
+                let p = ui.painter_at(rect);
+                let font = egui::FontId::proportional(12.);
+                let label_width = ["Copy address", "Copied"]
+                    .into_iter()
+                    .map(|text| p.layout_no_wrap(text.into(), font.clone(), MUTED).size().x)
+                    .fold(0., f32::max);
+                // 26pt for the icon and gap, plus a real trailing inset.
+                // Preserve room for the address before choosing the text variant.
+                let labelled_width = (26. + label_width + 12.).ceil();
+                let with_label = rect.width() >= (labelled_width + 145.).max(270.);
+                let edge = if with_label { labelled_width } else { 33. }.min(rect.width());
+                let button_rect = egui::Rect::from_min_max(
+                    rect.right_top() - egui::vec2(edge, -6.),
+                    rect.right_bottom() - egui::vec2(0., 6.),
+                );
+                let response = ui.interact(button_rect, row.id.with("copy"), egui::Sense::click());
                 response.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Copy address")
                 });
-                let p = ui.painter_at(rect);
-                let edge = (rect.width() * 0.45).clamp(32., 113.);
-                let button_rect = egui::Rect::from_min_max(
-                    rect.right_top() - egui::vec2(edge, 0.),
-                    rect.right_bottom(),
-                );
-                let blend = super::eased(ui.ctx(), response.id.with("hover"), response.hovered());
-                p.rect_filled(
-                    button_rect,
-                    7.,
-                    egui::Color32::from_gray(54 + (9. * blend) as u8),
-                );
+                let when = ui.input(|input| input.time);
+                let receipt = response.id.with("receipt");
+                if response.clicked() {
+                    ui.ctx().copy_text(address.clone());
+                    ui.data_mut(|data| data.insert_temp(receipt, when + 1.2));
+                }
+                let copied = ui.data(|data| data.get_temp::<f64>(receipt)).is_some_and(|until| until > when);
+                if copied {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
+                }
+                let hover = super::eased(ui.ctx(), response.id.with("hover"), response.hovered() || response.has_focus());
+                let press = super::eased(ui.ctx(), response.id.with("press"), response.is_pointer_button_down_on());
+                let success = super::eased(ui.ctx(), response.id.with("copied"), copied);
+                let face = button_rect.shrink(1.4 * press);
+                p.rect_filled(face, 7., egui::Color32::from_gray(54)
+                    .lerp_to_gamma(super::ORANGE.gamma_multiply(0.56), hover)
+                    .lerp_to_gamma(super::GREEN.gamma_multiply(0.5), success));
                 let addr = egui::Rect::from_min_max(
                     rect.min,
                     egui::pos2(button_rect.left() - 6., rect.bottom()),
                 );
                 p.with_clip_rect(addr).text(
-                    addr.left_center(),
+                    addr.left_top() + egui::vec2(1., 2.),
+                    egui::Align2::LEFT_TOP,
+                    scope,
+                    egui::FontId::new(10., super::heading_font()),
+                    if scope == "INTERNET" { super::ORANGE } else { super::BLUE },
+                );
+                p.with_clip_rect(addr).text(
+                    addr.left_center() + egui::vec2(0., 7.),
                     egui::Align2::LEFT_CENTER,
                     &address,
-                    egui::FontId::new(14., super::heading_font()),
+                    egui::FontId::new(16., super::heading_font()),
                     TEXT,
                 );
-                let icon_x = if edge < 89. {
+                let icon_x = if !with_label {
                     button_rect.center().x
                 } else {
                     button_rect.left() + 13.
                 };
-                let icon_offset = if edge >= 89. {
+                let icon_offset = if with_label {
                     super::dashboard_art::optical_offset(&p, egui::FontId::proportional(12.))
                 } else {
                     0.
@@ -1155,19 +1191,16 @@ fn overview_address(ui: &mut Ui, address: String) {
                     14.,
                     255,
                 );
-                if edge >= 89. {
+                if with_label {
                     p.text(
-                        button_rect.left_center() + egui::vec2(25., 0.),
+                        button_rect.left_center() + egui::vec2(26., 0.),
                         egui::Align2::LEFT_CENTER,
-                        "Copy address",
-                        egui::FontId::proportional(12.),
-                        if response.hovered() { TEXT } else { MUTED },
+                        if copied { "Copied" } else { "Copy address" },
+                        font,
+                        MUTED.lerp_to_gamma(TEXT, hover.max(success)),
                     );
                 }
-                copy |= response.on_hover_text(format!("Copy {address}")).clicked();
-                if copy {
-                    ui.ctx().copy_text(address);
-                }
+                response.on_hover_text(if copied { "Address copied".to_owned() } else { format!("Copy {address}") });
             });
         });
 }
@@ -1193,6 +1226,43 @@ fn copy_address(ui: &mut Ui, address: String) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn overview_copy_caption_fits_and_both_sizes_copy_the_full_endpoint() {
+        let endpoint = "203.0.113.124:7777";
+        for (width, wants_label) in [(325_f32, true), (245_f32, false)] {
+            let ctx = egui::Context::default();
+            super::super::theme(&ctx);
+            let canvas = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 110.));
+            let run = |events| ctx.run(
+                egui::RawInput { screen_rect: Some(canvas), events, ..Default::default() },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        super::overview_address(ui, "INTERNET", endpoint.to_owned());
+                    });
+                },
+            );
+            let first = run(Vec::new());
+            let copy = first.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Copy address" => {
+                    let visible = t.visual_bounding_rect();
+                    assert!(shape.clip_rect.contains_rect(visible) && canvas.contains_rect(visible));
+                    Some(visible)
+                }
+                _ => None,
+            });
+            assert_eq!(copy.is_some(), wants_label);
+            let target = egui::pos2(width - 30., 31.);
+            let mut output = egui::FullOutput::default();
+            for pressed in [true, false] {
+                output.append(run(vec![
+                    egui::Event::PointerMoved(target),
+                    egui::Event::PointerButton { pos: target, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
+                ]));
+            }
+            assert!(output.platform_output.commands.iter().any(|c| matches!(c,
+                egui::OutputCommand::CopyText(s) if s == endpoint)));
+        }
+    }
     use super::*;
 
     #[test]

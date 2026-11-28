@@ -58,9 +58,11 @@ pub struct View {
     pub setup_state: SetupState,
     pub has_saved_server_profile: bool,
     pub password_target: Option<Endpoint>,
+    pub admin_session_until: Option<(Endpoint, Instant)>,
     pub config: Config,
     pub install: Install,
     pub processes: Processes,
+    pub resource_use: Option<process::ResourceUse>,
     pub force_targets: Vec<Instance>,
     pub owned: bool,
     pub booting: bool,
@@ -72,6 +74,7 @@ pub struct View {
     pub network_bindings: Option<Vec<Binding>>,
     pub network_management: Option<SocketAddrV4>,
     pub router_status: Option<forwarding::Status>,
+    pub router_issue: Option<String>,
     pub retry: Option<u64>,
     pub link: Link,
     pub query: Option<Query>,
@@ -104,6 +107,16 @@ pub struct View {
     pub idle_ready: bool,
     pub notice: String,
     pub error: bool,
+}
+
+impl View {
+    /// UI hint only. The worker rechecks the actual credential and listener.
+    pub fn has_recent_admin(&self, target: Endpoint) -> bool {
+        matches!(self.link, Link::Connected)
+            && self.password_target == Some(target)
+            && self.admin_session_until
+                .is_some_and(|(endpoint, until)| endpoint == target && Instant::now() < until)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -146,13 +159,14 @@ pub enum Action {
     },
     SetJoinPassword {
         target: Endpoint,
-        admin: Zeroizing<String>,
+        /// None means the selected endpoint must have a live verified Administrator session.
+        admin: Option<Zeroizing<String>>,
         /// None is an explicitly confirmed removal, never an empty form.
         player: Option<Zeroizing<String>>,
     },
     ChangeAdminPassword {
         target: Endpoint,
-        current: Zeroizing<String>,
+        current: Option<Zeroizing<String>>,
         new: Zeroizing<String>,
     },
     PrepareSteamCmd,
@@ -418,9 +432,45 @@ impl Drop for SetupJob {
     }
 }
 
+const ADMIN_SESSION_TTL: Duration = Duration::from_secs(5 * 60);
+
+/// Never copied into View or sent to the Windows credential store.
+struct AdminSession {
+    target: Endpoint,
+    pin: String,
+    until: Instant,
+    token: Zeroizing<String>,
+}
+
+impl AdminSession {
+    fn new(target: Endpoint, pin: String, token: Zeroizing<String>) -> Self {
+        Self { target, pin, until: Instant::now() + ADMIN_SESSION_TTL, token }
+    }
+
+    fn matches(&self, target: Endpoint, pin: &str, now: Instant) -> bool {
+        self.target == target && self.pin == pin && now < self.until
+    }
+
+    fn verify(&self, client: &Api) -> Result<()> {
+        // Verify the exact privilege locally as well as checking signature/
+        // lifetime against the pinned server. APIToken is not sufficient.
+        ensure!(
+            api::credential_role(&self.token).is_ok_and(|role| role == "Administrator"),
+            "The active credential is not an Administrator session. No change was sent."
+        );
+        client.verify_token(&self.token, api::TokenPrivilege::Administrator)
+            .context("Administrator session expired or could not be verified. Sign in again. No change was sent.")
+    }
+}
+
+struct AdminReconnect {
+    administrator: Zeroizing<String>,
+    application: Zeroizing<String>,
+}
+
 enum AdminRotation {
     Unconfirmed,
-    Changed(Option<Zeroizing<String>>),
+    Changed(Option<AdminReconnect>),
 }
 
 struct Worker {
@@ -442,8 +492,10 @@ struct Worker {
     first_install: Option<(PathBuf, Option<String>)>,
     staged_target: Option<(PathBuf, Option<u32>)>,
     loading_until: Option<Instant>,
+    worlds_check: Option<(Endpoint, Instant)>,
     idle_since: Option<Instant>,
     token: Option<Zeroizing<String>>,
+    admin_session: Option<AdminSession>,
     // If clearing the remembered credential fails, do not reopen it this session.
     skipped_auth_records: BTreeSet<u16>,
     api: Option<Api>,
@@ -485,8 +537,10 @@ impl Worker {
             first_install: None,
             staged_target: None,
             loading_until: None,
+            worlds_check: None,
             idle_since: None,
             token: None,
+            admin_session: None,
             skipped_auth_records: BTreeSet::new(),
             api: None,
             api_endpoint: None,
@@ -551,6 +605,19 @@ impl Worker {
 
     fn publish(&mut self) {
         self.view.has_token = self.token.is_some();
+        if self.admin_session.as_ref().is_some_and(|session| {
+            self.stop.is_some()
+                || !matches!(self.view.link, Link::Connected | Link::Loading)
+                || !self.view.password_target.is_some_and(|target| {
+                    self.view.config.pins.get(&self.view.config.port).is_some_and(|pin| {
+                        session.matches(target, pin, Instant::now())
+                    })
+                })
+        }) {
+            self.admin_session = None;
+        }
+        self.view.admin_session_until = self.admin_session.as_ref()
+            .map(|session| (session.target, session.until));
         self.view.live_queue_matches = self
             .view
             .live_queue
@@ -879,6 +946,7 @@ impl Worker {
 
     fn poll(&mut self) {
         self.view.processes = self.scan.scan(&self.view.config.server);
+        self.view.resource_use = self.scan.resource_use(&self.view.processes);
         if let Some(run) = &mut self.owned {
             match run.observe(&self.view.processes) {
                 Ok(Some(status)) => {
@@ -953,10 +1021,14 @@ impl Worker {
             let _ = tail.poll(&self.log, "GAME LOG");
         }
         self.connection();
+        self.poll_worlds();
         self.apply_queued_options();
         self.poll_forwarding();
         if let Some(stop) = self.stop.take() {
             if self.view.processes.stopped() && self.owned.is_none() {
+                if self.view.install.ready() {
+                    self.view.net_tuning = network_tuning::read(&self.view.config.server).ok();
+                }
                 self.say("Server stopped");
                 let result = match stop.after {
                     AfterStop::Stay => Ok(()),
@@ -1045,7 +1117,15 @@ impl Worker {
             });
         }
         let live = listeners::bindings()?;
+        let world_loaded = self.view.game.as_ref().and_then(|game| game.is_game_running) == Some(true);
         for port in &ports {
+            if port.internal != config.port && !world_loaded
+                && !live.iter().any(|binding| binding.pid == endpoint.instance.pid
+                    && binding.protocol == port.protocol
+                    && binding.port == port.internal && binding.covers_ipv4(local))
+            {
+                bail!("Load a world first. The game has not opened its reliable TCP port {} yet. Then check the router again.", port.internal);
+            }
             ensure!(
                 live.iter()
                     .any(|binding| binding.pid == endpoint.instance.pid
@@ -1239,8 +1319,10 @@ impl Worker {
                         if let Some(token) = &self.token {
                             match api::game_state(api, token) {
                                 Ok(game) => {
+                                    if self.loading_until.take().is_some() {
+                                        self.worlds_check = None;
+                                    }
                                     self.view.game = Some(game);
-                                    self.loading_until = None;
                                     Link::Connected
                                 }
                                 Err(error)
@@ -1595,6 +1677,10 @@ impl Worker {
                 Self::login_as_admin(&client, password)?
             } else {
                 let token = Self::take_login_token(reply.take())?;
+                ensure!(
+                    api::credential_role(&token).is_ok_and(|role| role == "Administrator"),
+                    "The game did not issue an administrator credential"
+                );
                 client.verify_token(&token, api::TokenPrivilege::Administrator)
                     .context("Setup was accepted, but the game could not verify the administrator credential. Check setup again and use the password you just chose.")?;
                 token
@@ -1618,6 +1704,7 @@ impl Worker {
             self.api = Some(client);
             self.api_endpoint = Some(before);
             self.token = Some(remembered);
+            self.admin_session = Some(AdminSession::new(before, pin, admin));
             self.say("Local server connected with its existing Windows-protected credential");
             return Ok(());
         }
@@ -1634,6 +1721,7 @@ impl Worker {
         self.api = Some(client);
         self.api_endpoint = Some(before);
         let stored = self.store_application_token(port, &pin, token);
+        self.admin_session = Some(AdminSession::new(before, pin, admin));
         if stored {
             self.say("Local server connected; Windows protects the application credential");
         } else {
@@ -1671,8 +1759,8 @@ impl Worker {
         Ok(Zeroizing::new(token.to_owned()))
     }
 
-    /// Only the verified application token, never either password or a game admin
-    /// token, is retained in memory and saved to this user's encrypted store.
+    /// Only the verified application token is persisted in this user's encrypted
+    /// store. Passwords and the short Administrator session are never persisted.
     fn store_application_token(&mut self, port: u16, pin: &str, token: Zeroizing<String>) -> bool {
         let stored =
             api::credentials::save(&self.data, port, &self.view.config.server, pin, &token).is_ok();
@@ -1683,17 +1771,44 @@ impl Worker {
         stored
     }
 
+    fn authorize_password_change(
+        &mut self,
+        client: &Api,
+        target: Endpoint,
+        pin: &str,
+        password: Option<&str>,
+    ) -> Result<AdminSession> {
+        if let Some(password) = password {
+            validate_password(password, 1)?;
+            let token = Self::login_as_admin(client, password).context(
+                "Could not verify the current administrator password. No change was sent."
+            )?;
+            return Ok(AdminSession::new(target, pin.to_owned(), token));
+        }
+
+        // Take the verified credential out while it is in use. A rejected or
+        // uncertain request leaves no reusable in-memory authorization.
+        let session = self.admin_session.take()
+            .filter(|session| session.matches(target, pin, Instant::now()))
+            .context("Administrator session expired or the server changed. Sign in again. No change was sent.")?;
+        session.verify(client)?;
+        ensure!(
+            Instant::now() < session.until,
+            "Administrator session expired. Sign in again. No change was sent."
+        );
+        Ok(session)
+    }
+
     fn set_join_password(
         &mut self,
         target: Endpoint,
-        admin: &str,
+        admin: Option<&str>,
         player: Option<&str>,
     ) -> Result<()> {
-        validate_password(admin, 1)?;
         if let Some(password) = player {
             validate_password(password, 8)?;
             ensure!(
-                password != admin,
+                Some(password) != admin,
                 "Choose a player join password different from the administrator password."
             );
         }
@@ -1706,14 +1821,16 @@ impl Worker {
             before == target,
             "The selected server restarted or changed. Reopen the password form."
         );
-        self.ensure_api(before)?;
-        let administrator = Self::login_as_admin(self.api.as_ref().unwrap(), admin)?;
+        let pin = self.view.config.pins.get(&self.view.config.port)
+            .context("Verify and pin the local server certificate first")?.clone();
+        let client = Api::new(before.socket, &pin)?;
+        let administrator = self.authorize_password_change(&client, before, &pin, admin)?;
         ensure!(
-            self.endpoint()? == before,
-            "The server changed before the password update"
+            self.endpoint()? == before && Instant::now() < administrator.until,
+            "The server changed or administrator session expired before the password update"
         );
-        let result = self.api.as_ref().unwrap().call(
-            Some(&administrator),
+        let result = client.call(
+            Some(&administrator.token),
             "SetClientPassword",
             Some(json!({"Password": player.unwrap_or_default()})),
         );
@@ -1726,6 +1843,7 @@ impl Worker {
             );
         }
         result?;
+        self.admin_session = Some(administrator);
         self.say(if player.is_some() {
             "Player join password saved by the game. Players may need to sign in again."
         } else {
@@ -1734,15 +1852,25 @@ impl Worker {
         Ok(())
     }
 
+    #[cfg(test)]
     fn rotate_admin_connection(
         client: &Api,
         current: &str,
         new: &str,
+        require_same_endpoint: impl FnMut() -> Result<()>,
+    ) -> Result<AdminRotation> {
+        let admin = Self::login_as_admin(client, current).context(
+            "Could not verify the current administrator password. No change was sent."
+        )?;
+        Self::rotate_authenticated_admin(client, admin, new, require_same_endpoint)
+    }
+
+    fn rotate_authenticated_admin(
+        client: &Api,
+        admin: Zeroizing<String>,
+        new: &str,
         mut require_same_endpoint: impl FnMut() -> Result<()>,
     ) -> Result<AdminRotation> {
-        let admin = Self::login_as_admin(client, current).map_err(|_| {
-            anyhow!("Could not verify the current administrator password. Enter the password from Satisfactory's Server Manager. No change was sent.")
-        })?;
         require_same_endpoint()?;
         let reply = client.call(
             Some(&admin),
@@ -1766,26 +1894,25 @@ impl Worker {
                 None => return Ok(AdminRotation::Unconfirmed),
             },
         }
-        let reconnect = (|| -> Result<Zeroizing<String>> {
+        let reconnect = (|| -> Result<AdminReconnect> {
             require_same_endpoint()?;
             let administrator = Self::login_as_admin(client, new)?;
             require_same_endpoint()?;
             let application = Self::issue_application_token(client, &administrator)?;
             require_same_endpoint()?;
-            Ok(application)
+            Ok(AdminReconnect { administrator, application })
         })();
         Ok(AdminRotation::Changed(reconnect.ok()))
     }
 
-    fn change_admin_password(&mut self, target: Endpoint, current: &str, new: &str) -> Result<()> {
-        validate_password(current, 1)?;
+    fn change_admin_password(&mut self, target: Endpoint, current: Option<&str>, new: &str) -> Result<()> {
         validate_password(new, 8)?;
         ensure!(
             !new.trim().is_empty(),
             "The new administrator password cannot be blank."
         );
         ensure!(
-            current != new,
+            current != Some(new),
             "Choose a new administrator password different from the current one."
         );
         ensure!(
@@ -1806,13 +1933,22 @@ impl Worker {
             .context("Verify and pin the local server certificate first")?
             .clone();
         let client = Api::new(before.socket, &pin)?;
-        let outcome = Self::rotate_admin_connection(&client, current, new, || {
+        let admin = self.authorize_password_change(&client, before, &pin, current)?;
+        // The expiry matters for authorizing the change, not for reconnecting
+        // with the new password once the old session has been invalidated.
+        let mut first = true;
+        let outcome = Self::rotate_authenticated_admin(&client, admin.token, new, || {
             ensure!(
                 self.endpoint().is_ok_and(|endpoint| endpoint == before),
                 "The selected server restarted or changed. Reopen the password form."
             );
+            if first {
+                ensure!(Instant::now() < admin.until, "Administrator session expired. No change was sent.");
+                first = false;
+            }
             Ok(())
         })?;
+        self.admin_session = None;
 
         // Only alter local auth after the mutation is accepted or could have
         // reached the game. A rejected current password leaves it untouched.
@@ -1837,10 +1973,12 @@ impl Worker {
             AdminRotation::Changed(None) => bail!(
                 "The game accepted the administrator password change, but SatisHost could not reconnect. Reconnect using the new administrator password.{storage_note}"
             ),
-            AdminRotation::Changed(Some(token)) => {
+            AdminRotation::Changed(Some(tokens)) => {
                 self.api = Some(client);
                 self.api_endpoint = Some(before);
-                if self.store_application_token(port, &pin, token) {
+                let stored = self.store_application_token(port, &pin, tokens.application);
+                self.admin_session = Some(AdminSession::new(before, pin, tokens.administrator));
+                if stored {
                     self.say("Administrator password changed and SatisHost reconnected. Players and administrators may need to sign in again.");
                 } else {
                     self.say(format!("Administrator password changed and SatisHost reconnected for this session. Windows could not store the new connection.{storage_note}"));
@@ -2051,12 +2189,15 @@ impl Worker {
         if exposure_changed {
             self.forwarding = None;
             self.view.router_status = None;
+            self.view.router_issue = None;
         }
         if endpoint_changed || config.saved != old.saved {
             self.view.local_saves.clear();
             self.view.local_saves_read = false;
+            self.worlds_check = None;
         }
         if endpoint_changed {
+            self.admin_session = None;
             self.token = None;
             self.api = None;
             self.view.pin_candidate = None;
@@ -2190,7 +2331,30 @@ impl Worker {
         self.shutdown(false, AfterStop::Update)
     }
 
-    fn list_worlds(&mut self) -> Result<()> {
+    fn poll_worlds(&mut self) {
+        if !self.view.local_saves_read && let Err(error) = self.list_local_saves() {
+            self.log.add("HUB", format!("Could not scan local world saves: {error:#}"));
+            self.view.local_saves_read = true;
+        }
+        let Some(endpoint) = self.api_endpoint.filter(|endpoint| {
+            matches!(self.view.link, Link::Connected)
+                && !self.view.stopping
+                && self.view.password_target == Some(*endpoint)
+        }) else {
+            return;
+        };
+        if self.worlds_check.is_some_and(|(previous, at)| {
+            previous == endpoint && at.elapsed() < Duration::from_secs(15)
+        }) {
+            return;
+        }
+        self.worlds_check = Some((endpoint, Instant::now()));
+        if let Err(error) = self.list_server_sessions() {
+            self.log.add("HUB", format!("Save library refresh failed: {error:#}"));
+        }
+    }
+
+    fn list_local_saves(&mut self) -> Result<()> {
         let config = &self.view.config;
         let install_saved = config.server.join("FactoryGame/Saved");
         let mut local = api::local_save_files(&config.saved)?;
@@ -2199,7 +2363,17 @@ impl Worker {
         }
         self.view.local_saves = local;
         self.view.local_saves_read = true;
-        if self.token.is_some() {
+        Ok(())
+    }
+
+    fn list_worlds(&mut self) -> Result<()> {
+        let local = self.list_local_saves();
+        self.list_server_sessions()?;
+        local
+    }
+
+    fn list_server_sessions(&mut self) -> Result<()> {
+        if matches!(self.view.link, Link::Connected) && self.token.is_some() {
             let value = self.call("EnumerateSessions", None)?;
             self.view.sessions =
                 Some(serde_json::from_value(value).context("Decode server save list")?);
@@ -2277,10 +2451,19 @@ impl Worker {
                 );
                 self.forwarding = None;
                 self.view.router_status = None;
-                let (local, router) = self.forwarding_route()?;
-                let ports = self.forwarding_ports(local)?;
-                let session =
-                    forwarding::Session::review(self.view.completed + 1, local, router, ports)?;
+                self.view.router_issue = None;
+                let session = (|| {
+                    let (local, router) = self.forwarding_route()?;
+                    let ports = self.forwarding_ports(local)?;
+                    forwarding::Session::review(self.view.completed + 1, local, router, ports)
+                })();
+                let session = match session {
+                    Ok(session) => session,
+                    Err(error) => {
+                        self.view.router_issue = Some(format!("{error:#}"));
+                        return Err(error);
+                    }
+                };
                 self.view.router_status = Some(session.status());
                 self.forwarding = Some(session);
                 self.say("Checked router rules; nothing was changed");
@@ -2300,6 +2483,7 @@ impl Worker {
                 );
                 let result = session.enable(id);
                 self.view.router_status = Some(session.status());
+                self.view.router_issue = result.as_ref().err().map(|error| format!("{error:#}"));
                 result?;
                 self.say("Router confirmed temporary forwarding; Internet access is not verified");
             }
@@ -2354,6 +2538,7 @@ impl Worker {
                 files::atomic_json(&self.data.join("settings.json"), &config)?;
                 self.view.config = config;
                 self.api = None;
+                self.admin_session = None;
                 self.token = None;
                 self.view.pin_candidate = None;
                 self.view.options = None;
@@ -2368,6 +2553,7 @@ impl Worker {
                 files::atomic_json(&self.data.join("settings.json"), &config)?;
                 self.view.config = config;
                 self.api = None;
+                self.admin_session = None;
                 self.token = None;
                 self.view.pin_candidate = None;
                 self.view.options = None;
@@ -2387,6 +2573,7 @@ impl Worker {
                     .as_ref()
                     .unwrap()
                     .verify_token(trimmed, api::TokenPrivilege::Application)?;
+                self.admin_session = None;
                 self.token = Some(Zeroizing::new(trimmed.to_owned()));
                 self.say("Application token verified for this SatisHost session");
             }
@@ -2407,12 +2594,14 @@ impl Worker {
                 target,
                 admin,
                 player,
-            } => self.set_join_password(target, &admin, player.as_ref().map(|p| p.as_str()))?,
+            } => self.set_join_password(
+                target, admin.as_ref().map(|p| p.as_str()), player.as_ref().map(|p| p.as_str()),
+            )?,
             Action::ChangeAdminPassword {
                 target,
                 current,
                 new,
-            } => self.change_admin_password(target, &current, &new)?,
+            } => self.change_admin_password(target, current.as_ref().map(|p| p.as_str()), &new)?,
             Action::PrepareSteamCmd => {
                 self.refresh_steam();
                 if self.view.steam.is_some() {
@@ -2444,6 +2633,7 @@ impl Worker {
                 });
             }
             Action::Disconnect => {
+                self.admin_session = None;
                 api::credentials::clear(&self.data, self.view.config.port)?;
                 self.skipped_auth_records.remove(&self.view.config.port);
                 self.token = None;
@@ -2788,7 +2978,7 @@ impl Worker {
                 )?;
             }
             Action::AutoLoad(name) => {
-                if mod_control::protection_enabled(&self.view.config)? {
+                if !name.is_empty() && mod_control::protection_enabled(&self.view.config)? {
                     let sessions: Sessions =
                         serde_json::from_value(self.call("EnumerateSessions", None)?)?;
                     let mut matching = sessions
@@ -2811,7 +3001,12 @@ impl Worker {
                     }
                 }
                 self.call("SetAutoLoadSessionName", Some(json!({"SessionName":name})))?;
-                self.say("Startup session preference updated");
+                let (api, token) = self.authed()?;
+                let actual = api::game_state(api, token).context("Could not verify the startup world after updating it")?;
+                let confirmed = actual.auto_load_session_name == name;
+                self.view.game = Some(actual);
+                ensure!(confirmed, "The game did not confirm the requested startup world");
+                self.say(if name.is_empty() { "Choose a world manually at next server startup" } else { "The latest save from this world will load at server startup" });
             }
             Action::Save(name) => {
                 let name = files::save_name(&name)?;
@@ -2859,9 +3054,15 @@ impl Worker {
                     "Read the selected server's configuration before applying"
                 );
                 let config = self.view.config.clone();
-                let applied = network_tuning::apply(&config.server, &patch, &stamp, || {
+                let applied = match network_tuning::apply(&config.server, &patch, &stamp, || {
                     guard_stopped(&mut self.scan, &config)
-                })?;
+                }) {
+                    Ok(applied) => applied,
+                    Err(error) => {
+                        self.view.net_tuning = network_tuning::read(&config.server).ok();
+                        return Err(error.context("Reloaded startup limits from disk. Review the current values before applying again."));
+                    }
+                };
                 self.view.net_tuning = Some(applied.snapshot);
                 if let Some(backup) = applied.backup {
                     self.log.add(
@@ -2943,12 +3144,16 @@ impl Worker {
                 self.say(receipt?);
             }
             Action::Console(command) => {
-                ensure!(
-                    ["stat fps", "stat unit", "stat net", "stat none"].contains(&command.as_str()),
-                    "Select a supported diagnostic command"
-                );
+                let check = api::diagnostic_index(&command)
+                    .context("Select a supported diagnostic command")?;
+                let command = api::DIAGNOSTIC_COMMANDS[check];
                 let result = self.call("RunCommand", Some(json!({"Command":command})))?;
-                self.log.add("API CONSOLE", &command);
+                let accepted = api::diagnostic_accepted(&result)?;
+                if !accepted {
+                    self.log.add("API REJECTED", command);
+                    anyhow::bail!("The game did not accept {command} in this server build");
+                }
+                self.log.add("API COMMAND", command);
                 if let Some(lines) = result["commandResult"]
                     .as_str()
                     .or_else(|| result["CommandResult"].as_str())
@@ -2957,7 +3162,7 @@ impl Worker {
                         self.log.add("API CONSOLE", line);
                     }
                 }
-                self.say("Diagnostic command submitted");
+                self.say("Server accepted the diagnostic command");
             }
         }
         Ok(())
@@ -3304,6 +3509,103 @@ mod tests {
         Ok((client, server))
     }
 
+    fn password_test_worker(data: PathBuf) -> Worker {
+        Worker::new(
+            data,
+            Config::default(),
+            Arc::new(Mutex::new(Arc::new(View::default()))),
+            Log::default(),
+        )
+    }
+
+    fn password_test_target() -> Endpoint {
+        Endpoint {
+            instance: Instance { pid: 1, started: 100 },
+            socket: "127.0.0.1:7777".parse().unwrap(),
+        }
+    }
+
+    #[test]
+    fn cached_admin_checks_expiry_listener_certificate_and_exact_role() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let mut worker = password_test_worker(fixture.path().to_path_buf());
+        let target = password_test_target();
+        let (client, server) = rotation_server(vec![])?;
+        assert!(worker.authorize_password_change(&client, target, "selected", None).is_err());
+        for (endpoint, cert, expired, role) in [
+            (target, "selected", true, "Administrator"),
+            (target, "different", false, "Administrator"),
+            (Endpoint { instance: Instance { started: 101, ..target.instance }, ..target },
+                "selected", false, "Administrator"),
+            (target, "selected", false, "APIToken"),
+            (target, "selected", false, "Client"),
+        ] {
+            let mut session = AdminSession::new(endpoint, cert.into(), Zeroizing::new(fixture_token(role, '1')));
+            if expired {
+                session.until = Instant::now();
+            }
+            worker.admin_session = Some(session);
+            assert!(worker.authorize_password_change(&client, target, "selected", None).is_err());
+            assert!(worker.admin_session.is_none());
+        }
+        server.join().unwrap()?;
+        Ok(())
+    }
+
+    #[test]
+    fn cached_admin_sends_no_old_password_and_reauthenticates_with_new_password() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let mut worker = password_test_worker(fixture.path().to_path_buf());
+        let target = password_test_target();
+        let old_admin = fixture_token("Administrator", '1');
+        let new_admin = fixture_token("Administrator", '2');
+        let app_token = fixture_token("APIToken", '3');
+        worker.admin_session = Some(AdminSession::new(
+            target, "selected".into(), Zeroizing::new(old_admin.clone()),
+        ));
+        let (client, server) = rotation_server(vec![
+            verify_step(&old_admin, "Administrator"),
+            rotation_update_step(&old_admin, "204 No Content", None),
+            login_step(NEW_FIXTURE, Some(&new_admin)),
+            verify_step(&new_admin, "Administrator"),
+            RotationStep {
+                function: "RunCommand",
+                bearer: Some(new_admin.clone()),
+                data: json!({"Command":"server.GenerateAPIToken"}),
+                status: "200 OK",
+                reply: Some(json!({"data":{"commandResult":format!("API token: {app_token}")}})),
+            },
+            verify_step(&app_token, "APIToken"),
+        ])?;
+        let authorization = worker.authorize_password_change(&client, target, "selected", None)?;
+        let result = Worker::rotate_authenticated_admin(&client, authorization.token, NEW_FIXTURE, || Ok(()))?;
+        assert!(matches!(result, AdminRotation::Changed(Some(tokens))
+            if tokens.administrator.as_str() == new_admin && tokens.application.as_str() == app_token));
+        assert!(worker.admin_session.is_none());
+        server.join().unwrap()?;
+        Ok(())
+    }
+
+    #[test]
+    fn cached_admin_rejection_stops_before_sending_any_password_change() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let mut worker = password_test_worker(fixture.path().to_path_buf());
+        let target = password_test_target();
+        let old_admin = fixture_token("Administrator", '1');
+        worker.admin_session = Some(AdminSession::new(
+            target, "selected".into(), Zeroizing::new(old_admin.clone()),
+        ));
+        let (client, server) = rotation_server(vec![RotationStep {
+            status: "403 Forbidden",
+            reply: None,
+            ..verify_step(&old_admin, "Administrator")
+        }])?;
+        assert!(worker.authorize_password_change(&client, target, "selected", None).is_err());
+        assert!(worker.admin_session.is_none());
+        server.join().unwrap()?;
+        Ok(())
+    }
+
     #[test]
     fn admin_rotation_reauthenticates_before_issuing_a_fresh_app_token() -> Result<()> {
         let old_admin = fixture_token("Administrator", '1');
@@ -3335,7 +3637,7 @@ mod tests {
                 Ok(())
             })?;
         assert!(
-            matches!(result,AdminRotation::Changed(Some(ref token)) if token.as_str() == app_token)
+            matches!(result,AdminRotation::Changed(Some(ref tokens)) if tokens.application.as_str() == app_token)
         );
         assert_eq!(endpoint_checks, 4);
         server.join().unwrap()?;

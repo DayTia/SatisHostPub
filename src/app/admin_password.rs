@@ -2,6 +2,7 @@ use super::*;
 use crate::app::claim::secret_input;
 use crate::process::listeners::Endpoint;
 use crate::worker::validate_password;
+use zeroize::Zeroize;
 
 #[derive(Default)]
 pub(super) struct Draft {
@@ -61,12 +62,17 @@ impl Hub {
                 return;
             }
             let draft = &mut self.admin_password;
-            secret_input(
-                ui,
-                "admin-password-existing",
-                "Current administrator password",
-                &mut draft.current,
-            );
+            let recent = v.has_recent_admin(target);
+            if recent {
+                draft.current.zeroize();
+            } else {
+                secret_input(
+                    ui,
+                    "admin-password-existing",
+                    "Current administrator password",
+                    &mut draft.current,
+                );
+            }
             secret_input(
                 ui,
                 "admin-password-replacement",
@@ -81,7 +87,7 @@ impl Hub {
             );
             let new_valid =
                 !draft.new.trim().is_empty() && validate_password(&draft.new, 8).is_ok();
-            let distinct = *draft.new != *draft.current;
+            let distinct = recent || *draft.new != *draft.current;
             let same = *draft.new == *draft.repeat;
             if !draft.repeat.is_empty() && !same {
                 muted(ui, "The new passwords don't match.");
@@ -94,13 +100,13 @@ impl Hub {
                 );
             }
             let enabled = ready
-                && validate_password(&draft.current, 1).is_ok()
+                && (recent || validate_password(&draft.current, 1).is_ok())
                 && new_valid
                 && distinct
                 && same;
             ui.horizontal_wrapped(|ui| {
                 if primary(ui, enabled, "Review administrator password change") {
-                    let current = std::mem::take(&mut self.admin_password.current);
+                    let current = (!recent).then(|| std::mem::take(&mut self.admin_password.current));
                     let new = std::mem::take(&mut self.admin_password.new);
                     self.admin_password = Draft { target: Some(target), ..Default::default() };
                     self.ask(

@@ -1,8 +1,15 @@
-use std::{env, fs, path::PathBuf, process::Command};
+#[path = "../../build_version.rs"]
+mod build_version;
+
+use std::{env, fs, path::Path, path::PathBuf, process::Command};
 fn main() {
     println!("cargo:rerun-if-changed=resources/setup.rc");
     println!("cargo:rerun-if-changed=resources/setup.ico");
     println!("cargo:rerun-if-changed=resources/uninstall.ico");
+    let (version, numbers) = build_version::read(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+        env!("CARGO_PKG_VERSION"),
+    );
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -21,8 +28,6 @@ fn main() {
     let rc = tools.last().expect("Install Windows SDK resource compiler");
     let dest = out.join("setup.res");
     let source = out.join("setup.rc");
-    let version = env!("CARGO_PKG_VERSION");
-    let numbers = version.split('.').collect::<Vec<_>>().join(",");
     let template = fs::read_to_string("resources/setup.rc").expect("Read setup resource template");
     let remove = env::var_os("CARGO_FEATURE_INSTALLED_UNINSTALLER").is_some();
     let legacy = env::var_os("CARGO_FEATURE_LEGACY_UNINSTALLER").is_some();
@@ -52,7 +57,7 @@ fn main() {
         &source,
         template
             .replace("SATISHOST_VERSION_NUM", &numbers)
-            .replace("SATISHOST_VERSION_TEXT", version)
+            .replace("SATISHOST_VERSION_TEXT", &version)
             .replace("SATISHOST_ICONS", icons)
             .replace("SATISHOST_DESCRIPTION", description)
             .replace("SATISHOST_INTERNAL_NAME", name)

@@ -1,8 +1,8 @@
 //! Native surfaces for the approved graphite Updates and SteamCMD screens.
 use super::*;
-use egui::{Align, Layout, Response, Sense, Ui};
 #[cfg(test)]
 use egui::Rect;
+use egui::{Align, Layout, Response, Sense, Ui};
 
 macro_rules! update_glyphs {
     ($($variant:ident => $name:literal),+ $(,)?) => {
@@ -136,9 +136,23 @@ pub(super) fn status_head(ui: &mut Ui, title: &str, glyph: UpdateGlyph, label: &
     }
 }
 
+fn visible_row_width(ui: &Ui) -> f32 {
+    let available = ui.available_rect_before_wrap();
+    (available.right().min(ui.clip_rect().right()) - available.left()).max(0.)
+}
+
+fn available_control_width(ui: &Ui) -> f32 {
+    if ui.layout().main_wrap() {
+        // A wrapped row can move the widget to its next line.
+        ui.available_width().min(ui.clip_rect().width()).max(0.)
+    } else {
+        visible_row_width(ui)
+    }
+}
+
 pub(super) fn right<R>(ui: &mut Ui, height: f32, contents: impl FnOnce(&mut Ui) -> R) -> R {
     ui.allocate_ui_with_layout(
-        Vec2::new(ui.available_size_before_wrap().x.max(0.), height),
+        Vec2::new(visible_row_width(ui), height),
         Layout::right_to_left(Align::Center),
         contents,
     )
@@ -146,13 +160,14 @@ pub(super) fn right<R>(ui: &mut Ui, height: f32, contents: impl FnOnce(&mut Ui) 
 }
 
 pub(super) fn panel(ui: &mut Ui, min_height: f32, contents: impl FnOnce(&mut Ui, f32)) {
-    let x = if ui.available_width() >= 400. { 22 } else { 16 };
+    let outer = visible_row_width(ui);
+    let x = if outer >= 400. { 22 } else { 16 };
     Frame::new()
         .fill(PANEL)
         .corner_radius(14)
         .inner_margin(Margin::symmetric(x, 16))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
+            ui.set_width((outer - 2. * x as f32).max(0.));
             let top = ui.cursor().top();
             contents(ui, top);
             space_to(ui, top, (min_height - 32.).max(0.));
@@ -171,34 +186,120 @@ pub(super) fn row<S>(
     left: impl FnOnce(&mut S, &mut Ui, bool),
     right: impl FnOnce(&mut S, &mut Ui, bool),
 ) {
-    let width = ui.available_width();
+    let width = visible_row_width(ui);
     if width < 740. {
         left(state, ui, false);
         ui.add_space(12.);
         right(state, ui, false);
         return;
     }
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = 16.;
-        let left_width = ((width - 16.) * 0.667).round();
-        ui.allocate_ui_with_layout(
-            Vec2::new(left_width, 0.),
-            Layout::top_down(Align::Min),
-            |ui| {
-                ui.set_width(left_width);
-                left(state, ui, true);
-            },
+
+    // Fixed starting positions are calculated from the visible viewport,
+    // not from whatever width the first card reports after layout.
+    const GAP: f32 = 16.;
+    const MIN_RIGHT: f32 = 258.;
+    let right_width = ((width - GAP) * 0.345).round().max(MIN_RIGHT);
+    let left_width = width - GAP - right_width;
+    let start = ui.available_rect_before_wrap();
+    let left_rect = egui::Rect::from_min_max(
+        start.min,
+        egui::pos2(start.left() + left_width, start.bottom()),
+    );
+    let right_rect = egui::Rect::from_min_max(
+        egui::pos2(left_rect.right() + GAP, start.top()),
+        egui::pos2(start.left() + width, start.bottom()),
+    );
+    let row_id = ui.next_auto_id();
+    let column = |ui: &mut Ui, label, bounds: egui::Rect| {
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt(row_id.with(label))
+                .max_rect(bounds)
+                .layout(Layout::top_down(Align::Min)),
         );
-        let remainder = ui.available_width();
-        ui.allocate_ui_with_layout(
-            Vec2::new(remainder, 0.),
-            Layout::top_down(Align::Min),
-            |ui| {
-                ui.set_width(remainder);
-                right(state, ui, true);
-            },
+        child.set_width(bounds.width());
+        // Text, error strings and executable paths must not resize a lane.
+        child.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+        child
+    };
+    let mut lhs = column(ui, "updates-left", left_rect);
+    left(state, &mut lhs, true);
+    let mut rhs = column(ui, "updates-right", right_rect);
+    right(state, &mut rhs, true);
+    ui.advance_cursor_after_rect(egui::Rect::from_min_max(
+        start.min,
+        egui::pos2(
+            right_rect.right(),
+            lhs.min_rect().bottom().max(rhs.min_rect().bottom()),
+        ),
+    ));
+}
+
+/// Equal cards once there is room for both SteamCMD paths. Draw the two
+/// children once (including input), then give both backgrounds the tallest
+/// measured content height. A repair review can be longer than the adjacent
+/// executable card; it must not enlarge just the one tile or cover the next row.
+pub(super) fn steamcmd_cards<S>(
+    ui: &mut Ui,
+    state: &mut S,
+    left: impl FnOnce(&mut S, &mut Ui, bool, f32),
+    right: impl FnOnce(&mut S, &mut Ui, bool, f32),
+) {
+    let width = visible_row_width(ui);
+    const GAP: f32 = 16.;
+    if width < 740. {
+        panel(ui, 0., |ui, top| left(state, ui, false, top));
+        ui.add_space(12.);
+        panel(ui, 0., |ui, top| right(state, ui, false, top));
+        return;
+    }
+    let width_each = (width - GAP) * 0.5;
+    let origin = ui.next_widget_position();
+    let id = ui.next_auto_id();
+    let painter = ui.painter();
+    // Reserve the background slots first to keep text/hit areas in front.
+    let backgrounds = [
+        painter.add(egui::Shape::Noop),
+        painter.add(egui::Shape::Noop),
+    ];
+    let inner_pad = egui::vec2(16., 16.);
+    let column = |ui: &mut Ui, idx: usize| {
+        let lane = origin + egui::vec2(idx as f32 * (width_each + GAP), 0.);
+        let slot = egui::Rect::from_min_max(
+            lane + inner_pad,
+            egui::pos2(lane.x + width_each - inner_pad.x, ui.clip_rect().bottom().max(lane.y + inner_pad.y)),
         );
-    });
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt(id.with(idx))
+            .max_rect(slot).layout(Layout::top_down(Align::Min)));
+        // Cap x independently from the scroll viewport. Content may extend
+        // down, but only the parent scroll surface can reveal lower rows.
+        let horizontal_clip = egui::Rect::from_min_max(
+            egui::pos2(slot.left(), ui.clip_rect().top()),
+            egui::pos2(slot.right(), ui.clip_rect().bottom()),
+        );
+        child.set_clip_rect(ui.clip_rect().intersect(horizontal_clip));
+        child.set_width(slot.width());
+        child.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+        child
+    };
+    let mut lhs = column(ui, 0);
+    let top = lhs.cursor().top();
+    left(state, &mut lhs, true, top);
+    let mut rhs = column(ui, 1);
+    let top = rhs.cursor().top();
+    right(state, &mut rhs, true, top);
+    let bottom = (origin.y + 305.)
+        .max(lhs.min_rect().bottom().max(rhs.min_rect().bottom()) + inner_pad.y);
+    for (i, background) in backgrounds.into_iter().enumerate() {
+        let x = origin.x + i as f32 * (width_each + GAP);
+        ui.painter().set(background, egui::Shape::rect_filled(
+            egui::Rect::from_min_max(egui::pos2(x, origin.y), egui::pos2(x + width_each, bottom)),
+            14., PANEL,
+        ));
+    }
+    ui.advance_cursor_after_rect(egui::Rect::from_min_max(
+        origin, egui::pos2(origin.x + width, bottom),
+    ));
 }
 
 pub(super) fn rule(ui: &mut Ui) {
@@ -222,6 +323,21 @@ pub(super) fn field(ui: &mut Ui, value: &str) {
         });
 }
 
+/// Long absolute paths stay on one line; the full value remains selectable
+/// and visible on hover instead of pushing maintenance actions below the fold.
+pub(super) fn path_detail(ui: &mut Ui, caption: &str, path: &std::path::Path) {
+    let text = format!("{caption}: {}", path.display());
+    ui.add(egui::Label::new(RichText::new(&text).color(MUTED)).truncate())
+        .on_hover_ui(|ui| {
+            ui.set_max_width(520.);
+            ui.add(
+                egui::Label::new(RichText::new(&text).monospace())
+                    .wrap()
+                    .selectable(true),
+            );
+        });
+}
+
 pub(super) fn action(
     ui: &mut Ui,
     title: &str,
@@ -231,16 +347,17 @@ pub(super) fn action(
     accent: bool,
     selected: Option<bool>,
 ) -> Response {
-    let available = ui.available_width().min(ui.clip_rect().width()).max(24.);
+    let available = available_control_width(ui);
     let painter = ui.painter().clone();
     ui.add_enabled_ui(enabled, |ui| {
+        let glyph = glyph.filter(|_| available >= 53.);
         let icon_width = if glyph.is_some() { 23. } else { 0. };
         let mut job = egui::text::LayoutJob::simple_singleline(
             title.into(),
             FontId::new(13., heading_font()),
             TEXT,
         );
-        job.wrap.max_width = (available - 22. - icon_width).max(12.);
+        job.wrap.max_width = (available - 22. - icon_width).max(0.);
         job.wrap.max_rows = 1;
         job.wrap.break_anywhere = true;
         let text = ui.fonts(|fonts| fonts.layout_job(job));
@@ -322,19 +439,21 @@ pub(super) fn action(
 }
 
 pub(super) fn link(ui: &mut Ui, title: &str, glyph: Option<UpdateGlyph>) -> Response {
+    let available = available_control_width(ui);
+    let glyph = glyph.filter(|_| available >= 48.);
     let icon_width = if glyph.is_some() { 24. } else { 0. };
     let mut job = egui::text::LayoutJob::simple_singleline(
         title.into(),
         FontId::new(13., heading_font()),
         ACCENT_INK,
     );
-    job.wrap.max_width = (ui.available_width() - 12. - icon_width).max(12.);
+    job.wrap.max_width = (available - 12. - icon_width).max(0.);
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
     let galley = ui.fonts(|font| font.layout_job(job));
     let elided = galley.elided;
     let (rect, response) = ui.allocate_exact_size(
-        Vec2::new(galley.size().x + 12. + icon_width, 24.),
+        Vec2::new((galley.size().x + 12. + icon_width).min(available), 24.),
         Sense::click(),
     );
     response
@@ -547,6 +666,156 @@ mod tests {
                 rect.left() >= 0. && rect.right() <= 380. && rect.top() >= 0.,
                 "{title}: {rect:?}; {drawn:?}"
             );
+        }
+    }
+
+    #[test]
+    fn steamcmd_lanes_and_buttons_stay_inside_default_and_compact_windows() {
+        use crate::installer::{Intent, Plan, Status};
+        let long_path = PathBuf::from(format!(
+            r"C:\Program Files\Satisfactory Dedicated Server\{}\steamcmd.exe",
+            "SteamCMDToolLibraryForDifferentServerInstances".repeat(4)
+        ));
+        for (physical, dpi, scroll) in [
+            (egui::vec2(1160., 770.), 1., false),
+            (egui::vec2(1160., 770.), 1.25, true),
+            (egui::vec2(1160., 770.), 1.50, true),
+            (egui::vec2(640., 500.), 1., true),
+        ] {
+            let size = physical / dpi;
+            for phase in [
+                Status::Idle,
+                Status::Ready(long_path.clone()),
+                Status::Review(Plan {
+                    id: "geometry-test".into(),
+                    intent: Intent::Repair,
+                    previous_override: Some(long_path.clone()),
+                    previous_selection: Some(long_path.clone()),
+                }),
+            ] {
+                let target = if matches!(phase, Status::Review(_)) {
+                    "Install and select"
+                } else {
+                    "Install SteamCMD\u{2026}"
+                };
+                let (mut hub, mut view) = fixture(Check::Unchecked, "26728027");
+                view.steam_setup = phase;
+                view.observed_at = Some(Instant::now());
+                *hub.core.view.lock().unwrap() = Arc::new(view);
+                hub.page = Page::Steam;
+                hub.steam_setup = true;
+                hub.quick_setup = Some(false);
+                hub.reduced_motion = true;
+                let ctx = egui::Context::default();
+                theme(&ctx);
+                let mut action_visible = false;
+                let mut manual_visible = false;
+                let mut drawn = Vec::new();
+                let mut right_start = None;
+                let mut left_start = None;
+                let mut card_bounds = Vec::new();
+                for frame in 0..5 {
+                    let events = if scroll && frame >= 2 {
+                        vec![
+                            egui::Event::PointerMoved(egui::pos2(size.x - 100., 340.)),
+                            egui::Event::MouseWheel {
+                                unit: egui::MouseWheelUnit::Point,
+                                delta: egui::vec2(0., -210.),
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ]
+                    } else {
+                        Vec::new()
+                    };
+                    let mut input = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+                        time: Some(frame as f64 * 0.15),
+                        events,
+                        ..Default::default()
+                    };
+                    input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpi);
+                    let out = ctx.run(input, |ctx| hub.draw(ctx));
+                    for shape in out.shapes {
+                        match shape.shape {
+                            egui::Shape::Rect(ref r)
+                                if r.fill == PANEL && r.corner_radius.nw == 14 =>
+                            {
+                                if frame == 1 { card_bounds.push(r.rect); }
+                                assert!(
+                                    r.rect.right() <= shape.clip_rect.right() + 1.
+                                        && r.rect.right() <= size.x - 9.,
+                                    "{size:?}, card overflows {:?} within {:?}",
+                                    r.rect,
+                                    shape.clip_rect
+                                );
+                            }
+                            egui::Shape::Text(ref t) => {
+                                let title = t.galley.text();
+                                let rect = t.visual_bounding_rect();
+                                if frame == 1 && title == "Selected executable" {
+                                    left_start = Some(rect);
+                                }
+                                if frame == 1 && title == "Manage SteamCMD" {
+                                    right_start = Some(rect);
+                                }
+                                if frame == 4 || title == target {
+                                    drawn.push((frame, title.to_owned(), rect, shape.clip_rect));
+                                }
+                                if title == "Manual setup" && shape.clip_rect.contains_rect(rect) {
+                                    manual_visible = true;
+                                }
+                                if title == target
+                                    && rect.top() >= shape.clip_rect.top()
+                                    && rect.bottom() <= shape.clip_rect.bottom()
+                                {
+                                    assert!(
+                                        rect.left() >= shape.clip_rect.left() - 1.
+                                            && rect.right() <= shape.clip_rect.right() + 1.
+                                            && !t.galley.elided,
+                                        "{size:?}, clipped action {title}: {rect:?} within {:?}",
+                                        shape.clip_rect
+                                    );
+                                    action_visible = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                assert!(
+                    action_visible,
+                    "{size:?}: {target} was not fully reachable: {drawn:?}"
+                );
+                let [left_card, right_card, ..] = card_bounds.as_slice() else {
+                    panic!("Missing SteamCMD cards at {dpi}x: {card_bounds:?}");
+                };
+                assert!((left_card.width() - right_card.width()).abs() < 1.,
+                    "SteamCMD widths differ at {dpi}x: {card_bounds:?}");
+                if right_card.left() > left_card.right() {
+                    assert!((left_card.top() - right_card.top()).abs() < 1.
+                        && (left_card.bottom() - right_card.bottom()).abs() < 1.,
+                        "Side-by-side cards must have the same top and bottom: {card_bounds:?}");
+                } else {
+                    assert!((left_card.left() - right_card.left()).abs() < 1.
+                        && right_card.top() >= left_card.bottom(),
+                        "Stacked cards must fit the same column: {card_bounds:?}");
+                }
+                // At >100% DPI egui can cull the off-screen manual card in the
+                // first frame. Verify reachability after scrolling as well.
+                if let Some(manual) = card_bounds.get(2) {
+                    assert!(manual.top() >= left_card.bottom().max(right_card.bottom()),
+                        "SteamCMD must not cover the manual instructions: {card_bounds:?}");
+                }
+                assert!(manual_visible, "{size:?}: manual instructions not reachable: {drawn:?}");
+                if !scroll {
+                    let left = left_start.expect("missing left card");
+                    let right = right_start.expect("missing right card");
+                    assert!(
+                        right.left() > left.right() && right.top() < left.top(),
+                        "{size:?}, default cards not aligned: {left:?} / {right:?}"
+                    );
+                }
+            }
         }
     }
 }

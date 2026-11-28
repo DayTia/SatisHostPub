@@ -9,14 +9,33 @@ pub(super) fn secret_input(
     buffer: &mut Zeroizing<String>,
 ) -> egui::Response {
     ui.label(label);
-    let field = ui.add(
+    let field = ui.horizontal(|ui| {
+        let width = (ui.available_width() - 42.0).clamp(40.0, 346.0);
+        let (eye, reveal) = ui.allocate_exact_size(egui::vec2(28.0, 25.0), egui::Sense::click());
+        let visible = reveal.is_pointer_button_down_on()
+            || (reveal.has_focus() && ui.input(|i| i.key_down(egui::Key::Space)));
+        reveal.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Hold to show password"));
+        let ink = if visible || reveal.hovered() || reveal.has_focus() { ORANGE } else { MUTED };
+        let center = eye.center();
+        let stroke = egui::Stroke::new(1.4_f32, ink);
+        ui.painter().add(egui::Shape::closed_line(
+            vec![center + egui::vec2(-8.0, 0.0), center + egui::vec2(-4.0, -4.0),
+                 center + egui::vec2(4.0, -4.0), center + egui::vec2(8.0, 0.0),
+                 center + egui::vec2(4.0, 4.0), center + egui::vec2(-4.0, 4.0)],
+            stroke,
+        ));
+        ui.painter().circle_filled(center, 2.0, ink);
+        reveal.on_hover_text("Hold to show password");
+        ui.add(
         egui::TextEdit::singleline(&mut **buffer)
             .id_salt(id)
-            .password(true)
+            .password(!visible)
+            .interactive(!visible)
             .hint_text("Enter password")
             .char_limit(128)
-            .desired_width(346.0_f32.min(ui.available_width())),
-    );
+            .desired_width(width),
+        )
+    }).inner;
     field.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, label));
     // Do not keep password copies in egui's undo history across frames/submits.
     if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), field.id) {
@@ -191,6 +210,7 @@ impl Hub {
     pub(super) fn clear_join_password_draft(&mut self) {
         self.join_admin.zeroize();
         self.join_password.zeroize();
+        self.join_repeat.zeroize();
         self.join_password_open = false;
     }
 
@@ -204,6 +224,7 @@ impl Hub {
         if self.join_target != target {
             self.join_admin.zeroize();
             self.join_password.zeroize();
+            self.join_repeat.zeroize();
             self.join_target = target;
             self.join_password_open = false;
         }
@@ -216,7 +237,11 @@ impl Hub {
                 |ui| {
                     if target.is_some()
                         && !self.join_password_open
-                        && button(ui, ready, "Manage join password")
+                        && button(ui, ready, if self.quick.rendering {
+                            "Set optional player password"
+                        } else {
+                            "Manage join password"
+                        })
                     {
                         self.join_password_open = true;
                     }
@@ -232,30 +257,47 @@ impl Hub {
             if !self.join_password_open {
                 return;
             }
-            secret_input(
-                ui,
-                "join-current-admin",
-                "Existing administrator password",
-                &mut self.join_admin,
-            );
+            let recent = v.has_recent_admin(target);
+            if recent {
+                self.join_admin.zeroize();
+            } else {
+                secret_input(
+                    ui,
+                    "join-current-admin",
+                    "Existing administrator password",
+                    &mut self.join_admin,
+                );
+            }
             secret_input(
                 ui,
                 "join-new-password",
                 "New player join password",
                 &mut self.join_password,
             );
-            muted(
+            secret_input(
                 ui,
-                "Use at least 8 characters and make it different from the administrator password. Leave it blank only to remove protection.",
+                "join-confirm-password",
+                "Repeat new player join password",
+                &mut self.join_repeat,
             );
-            let admin_valid = validate_password(&self.join_admin, 1).is_ok();
+            if !self.join_repeat.is_empty() && *self.join_password != *self.join_repeat {
+                muted(ui, "The new passwords don't match.");
+            } else {
+                muted(
+                    ui,
+                    "Use at least 8 characters and make it different from the administrator password. Leave both fields blank only to remove protection.",
+                );
+            }
+            let admin_valid = recent || validate_password(&self.join_admin, 1).is_ok();
             let join_valid = validate_password(&self.join_password, 8).is_ok()
-                && *self.join_password != *self.join_admin;
+                && *self.join_password == *self.join_repeat
+                && (recent || *self.join_password != *self.join_admin);
             ui.horizontal_wrapped(|ui| {
                 let set = button(ui, ready && admin_valid && join_valid, "Review password change");
-                let clear = button(ui, ready && admin_valid && self.join_password.is_empty(), "Review password removal");
+                let clear = button(ui, ready && admin_valid && self.join_password.is_empty() && self.join_repeat.is_empty(), "Review password removal");
                 if set || clear {
-                    let admin = std::mem::take(&mut self.join_admin);
+                    let admin = (!recent).then(|| std::mem::take(&mut self.join_admin));
+                    self.join_repeat.zeroize();
                     let player = set.then(|| std::mem::take(&mut self.join_password));
                     self.ask(
                         if set { "Set player join password?" } else { "Remove player join password?" },
@@ -272,6 +314,7 @@ impl Hub {
                     self.join_password_open = false;
                     self.join_admin.zeroize();
                     self.join_password.zeroize();
+                    self.join_repeat.zeroize();
                 }
             });
         });

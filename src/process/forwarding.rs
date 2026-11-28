@@ -392,9 +392,14 @@ impl Gateway {
         let socket = UdpSocket::bind((local, 0))?;
         socket.set_multicast_ttl_v4(1)?;
         socket2::SockRef::from(&socket).set_multicast_if_v4(&local)?;
-        for version in [1, 2] {
+        for target in [
+            "urn:schemas-upnp-org:device:InternetGatewayDevice:2",
+            "urn:schemas-upnp-org:device:InternetGatewayDevice:1",
+            "urn:schemas-upnp-org:service:WANIPConnection:1",
+            "upnp:rootdevice",
+        ] {
             let query = format!(
-                "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:{version}\r\n\r\n"
+                "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: {target}\r\n\r\n"
             );
             socket.send_to(query.as_bytes(), (Ipv4Addr::new(239, 255, 255, 250), 1900))?;
         }
@@ -407,8 +412,8 @@ impl Gateway {
             .timeout(IO_TIMEOUT)
             .local_address(std::net::IpAddr::V4(local))
             .build()?;
-        let mut attempts = 0;
-        while Instant::now() < until && attempts < 3 {
+        let mut locations = std::collections::HashSet::new();
+        while Instant::now() < until && locations.len() < 6 {
             socket.set_read_timeout(Some(
                 until
                     .saturating_duration_since(Instant::now())
@@ -427,7 +432,9 @@ impl Gateway {
             else {
                 continue;
             };
-            attempts += 1;
+            if !locations.insert(location.clone()) {
+                continue;
+            }
             let Ok(response) = http
                 .get(location.clone())
                 .send()
@@ -441,8 +448,10 @@ impl Gateway {
             let Ok(xml) = bounded_xml(response) else {
                 continue;
             };
-            for (service, path) in services(&xml)? {
-                let control = safe_url(location.join(&path)?, router)?;
+            let Ok(services) = services(&xml) else { continue };
+            for (service, path) in services {
+                let Ok(control) = location.join(&path).map_err(anyhow::Error::from)
+                    .and_then(|url| safe_url(url, router)) else { continue };
                 let gateway = Self {
                     http: http.clone(),
                     service,

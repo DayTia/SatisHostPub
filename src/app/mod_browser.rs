@@ -466,87 +466,25 @@ fn dock(ui: &mut egui::Ui, draw: impl FnOnce(&mut egui::Ui)) {
         .show(ui, draw);
 }
 
-fn artwork_monogram(name: &str, id: &str) -> String {
-    let name = if name.is_empty() { id } else { name };
-    let words = name
-        .split(|c: char| !c.is_alphanumeric())
-        .filter_map(|word| word.chars().next())
-        .take(2)
-        .collect::<Vec<_>>();
-    if words.len() > 1 {
-        words
-            .into_iter()
-            .flat_map(char::to_uppercase)
-            .take(2)
-            .collect()
-    } else {
-        let capitals: String = name.chars().filter(|c| c.is_uppercase()).take(2).collect();
-        if capitals.chars().count() == 2 {
-            capitals
-        } else {
-            let letters: String = name
-                .chars()
-                .filter(|c| c.is_alphanumeric())
-                .flat_map(char::to_uppercase)
-                .take(2)
-                .collect();
-            if letters.is_empty() {
-                "M".into()
-            } else {
-                letters
-            }
-        }
-    }
-}
-
-fn fallback_mod_badge(ui: &mut egui::Ui, bounds: egui::Rect, row: &Entry<'_>, wait: bool) {
-    const ACCENTS: [Color32; 6] = [
-        Color32::from_rgb(235, 165, 94),
-        Color32::from_rgb(138, 198, 211),
-        Color32::from_rgb(153, 211, 166),
-        Color32::from_rgb(202, 165, 230),
-        Color32::from_rgb(227, 146, 132),
-        Color32::from_rgb(226, 201, 141),
-    ];
-    let pattern = row.id.bytes().fold(5381usize, |hash, c| {
-        hash.wrapping_mul(33) ^ usize::from(c.to_ascii_lowercase())
-    });
-    let accent = ACCENTS[pattern % ACCENTS.len()];
-    let side = (bounds.height() - 6.)
-        .min(bounds.width() - 6.)
-        .min(72.)
-        .max(0.);
-    if side < 8. {
+fn fallback_mod_badge(ui: &mut egui::Ui, bounds: egui::Rect, wait: bool) {
+    let side = bounds.height().min(bounds.width());
+    if side < 16. {
         return;
     }
-    let center = bounds.center();
-    let face = egui::Rect::from_center_size(center, Vec2::splat(side));
+    // A quiet package glyph marks missing media without posing as real artwork.
+    let size = (side * 0.42).clamp(16., 32.);
+    let axis = bounds.center() - egui::vec2(0., if side > 84. { 7. } else { 0. });
+    let glyph = egui::Rect::from_center_size(axis, Vec2::splat(size));
     let painter = ui.painter_at(bounds);
-    painter.rect_filled(face.translate(egui::vec2(0., 1.5)), 7., WELL);
-    painter.rect_filled(face, 7., Color32::from_gray(50).lerp_to_gamma(accent, 0.18));
-    let tab = egui::Rect::from_center_size(
-        face.center_top() + egui::vec2(0., side * 0.15),
-        egui::vec2(side * 0.36, side * 0.061),
-    );
-    painter.rect_filled(tab, 2., accent);
-    painter.text(
-        center + egui::vec2(0., if side > 58. { -2. } else { 2. }),
-        egui::Align2::CENTER_CENTER,
-        artwork_monogram(row.name, row.id),
-        FontId::new(side * 0.39, heading_font()),
-        TEXT,
-    );
-    if side > 58. {
+    painter.rect_filled(glyph.expand(3.), 7., WELL);
+    Glyph::Package.paint(&painter, axis, MUTED);
+    if side > 84. {
         painter.text(
-            face.left_bottom().lerp(face.right_bottom(), 0.5) - egui::vec2(0., 12.),
+            axis + egui::vec2(0., size * 0.5 + 12.),
             egui::Align2::CENTER_CENTER,
-            if wait {
-                "Loading artwork"
-            } else {
-                "Mod package"
-            },
-            FontId::proportional(8.5),
-            accent,
+            if wait { "Loading preview" } else { "No preview" },
+            FontId::proportional(10.),
+            MUTED,
         );
     }
 }
@@ -567,7 +505,7 @@ fn art_plane(
             let image = egui::Rect::from_center_size(rect.center(), Vec2::splat(side));
             egui::Image::new(tex).corner_radius(7).paint_at(ui, image);
         } else {
-            fallback_mod_badge(ui, rect, row, false);
+            fallback_mod_badge(ui, rect, false);
         }
         return;
     }
@@ -584,7 +522,7 @@ fn art_plane(
             egui::Image::new(tex).corner_radius(7).paint_at(ui, image);
         }
     } else {
-        fallback_mod_badge(ui, rect, row, previews.pending.contains(&key));
+        fallback_mod_badge(ui, rect, previews.pending.contains(&key));
     }
 }
 
@@ -596,12 +534,17 @@ fn mod_checkbox(ui: &mut egui::Ui, row: &Entry<'_>, can_change: bool) -> bool {
     let label = if row.profile_only && row.installable {
         "Add to server"
     } else if row.profile_only {
-        "Unavailable"
+        "Game only"
     } else if enabled {
         "Active"
     } else {
         "Inactive"
     };
+    if row.profile_only && !row.installable {
+        ui.add(egui::Label::new(RichText::new(label).color(MUTED).size(12.)))
+            .on_hover_text("This package is in your game profile. It is not installed or active on this server.");
+        return false;
+    }
     ui.add_enabled_ui(active, |ui| {
         let text_color = if enabled { ORANGE } else { MUTED };
         let galley =
@@ -1321,7 +1264,7 @@ impl Hub {
                 image: m
                     .thumbnail
                     .as_deref()
-                    .or_else(|| artwork(&m.id).and_then(|i| i.thumbnail.as_deref())),
+                    .or_else(|| artwork(&m.id).filter(|i| i.version == m.version).and_then(|i| i.thumbnail.as_deref())),
                 targets: &m.targets,
                 server_enabled: Some(true),
                 required_by: active_controls.and_then(|s| {
@@ -1346,7 +1289,7 @@ impl Hub {
                     image: m
                         .thumbnail
                         .as_deref()
-                        .or_else(|| artwork(&m.id).and_then(|i| i.thumbnail.as_deref())),
+                        .or_else(|| artwork(&m.id).filter(|i| i.version == m.version).and_then(|i| i.thumbnail.as_deref())),
                     targets: &m.targets,
                     server_enabled: Some(false),
                     required_by: None,
@@ -1372,7 +1315,7 @@ impl Hub {
                     } else {
                         "Not resolved in this game profile"
                     },
-                    image: local.and_then(|i| i.thumbnail.as_deref()),
+                    image: local.filter(|i| i.version == m.version).and_then(|i| i.thumbnail.as_deref()),
                     targets: &[],
                     server_enabled: Some(false),
                     required_by: None,
@@ -1523,9 +1466,9 @@ impl Hub {
         muted(
             ui,
             if from_game {
-                "Install compatible packages from your selected local game profile."
+                "Game profile only. None of these packages are installed on this server."
             } else {
-                "Disabled mods stay installed. Changes apply at the next start."
+                "Inactive server packages are retained here so you can re-enable them. Changes apply at the next start."
             },
         );
         if saw_refresh {
@@ -1673,7 +1616,7 @@ impl Hub {
                         muted(
                             ui,
                             format!(
-                                "{package_count} packages · {active_count} active at next start"
+                                "{package_count} server packages · {active_count} active at next start"
                             ),
                         );
                     });
@@ -2380,9 +2323,6 @@ mod tests {
             });
             assert_eq!(contains_sample, demo);
         }
-        assert_eq!(artwork_monogram("Infinite Nudge", row.id), "IN");
-        assert_eq!(artwork_monogram("SatisfactoryModManager", "SMM"), "SM");
-        assert_eq!(artwork_monogram("", ""), "M");
     }
     #[test]
     fn details_only_use_matching_plain_server_package_descriptors() {

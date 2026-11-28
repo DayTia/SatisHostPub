@@ -15,6 +15,8 @@ enum Mark {
     File,
     Folder,
     Play,
+    Refresh,
+    Picture,
 }
 
 impl Mark {
@@ -102,6 +104,15 @@ impl Mark {
                 (7., 5.),
                 (-7., 5.),
             ]),
+            Self::Refresh => {
+                path(&[(5., -2.), (3., -5.), (-1., -6.), (-5., -4.), (-6., 0.), (-5., 4.), (-1., 6.), (3., 5.), (5., 3.)]);
+                path(&[(5., -6.), (5., -2.), (1., -2.)]);
+            }
+            Self::Picture => {
+                p.rect_stroke(Rect::from_min_max(at(-6., -5.), at(6., 5.)), 2., stroke, egui::StrokeKind::Inside);
+                path(&[(-4., 3.), (-1., 0.), (1., 2.), (3., -1.), (5., 2.)]);
+                p.circle_filled(at(-2., -2.), 1., ink);
+            }
             Self::Play => path(&[(-3., -6.), (6., 0.), (-3., 6.), (-3., -6.)]),
         }
     }
@@ -185,7 +196,7 @@ fn pill(
     );
     if let Some(mark) = mark {
         let y = rect.center().y + dashboard_art::optical_for_galley(&p, &galley);
-        mark.paint(&p, pos2(rect.left() + 16., y), ORANGE);
+        mark.paint(&p, pos2(rect.left() + 16., y), if enabled { ORANGE } else { MUTED });
     }
     let left = if mark.is_some() {
         rect.left() + 30.
@@ -444,6 +455,18 @@ fn save_kind(save: &SaveHeader) -> &'static str {
     }
 }
 
+// Keep the server timestamp intact in the tooltip. A UTC date is short enough
+// to read in a row without silently treating UTC as the player's local time.
+fn display_save_date(raw: &str) -> String {
+    if let Some((date,time)) = raw.split_once('T')
+        && date.len() == 10
+        && time.ends_with('Z')
+        && let Some(clock) = time.get(..5)
+    {
+        format!("{date}  {clock}Z")
+    } else { raw.to_owned() }
+}
+
 fn save_row(ui: &mut Ui, save: &SaveHeader, selected: bool) -> bool {
     let (r, hit) = ui.allocate_exact_size(vec2(ui.available_width(), 60.), Sense::click());
     hit.widget_info(|| {
@@ -475,7 +498,10 @@ fn save_row(ui: &mut Ui, save: &SaveHeader, selected: bool) -> bool {
             ORANGE.gamma_multiply(amount),
         );
     }
-    let date_width = if r.width() > 390. { 128. } else { 0. };
+    let file_center = r.left_center() + vec2(22., 0.);
+    p.rect_filled(Rect::from_center_size(file_center, vec2(25., 29.)), 6., WELL.lerp_to_gamma(CONTROL, amount));
+    Mark::File.paint(&p, file_center, MUTED.lerp_to_gamma(ORANGE, amount));
+    let date_width = if r.width() > 350. { 134. } else { 0. };
     let elide = |text: &str, size, font, width: f32| {
         let mut job =
             egui::text::LayoutJob::simple_singleline(text.into(), FontId::new(size, font), TEXT);
@@ -488,21 +514,22 @@ fn save_row(ui: &mut Ui, save: &SaveHeader, selected: bool) -> bool {
         &save.save_name,
         15.,
         heading_font(),
-        r.width() - date_width - 28.,
+        r.width() - date_width - 57.,
     );
     p.galley_with_override_text_color(
-        r.min + vec2(16., 9.),
+        r.min + vec2(44., 9.),
         name,
         TEXT.lerp_to_gamma(ORANGE, amount),
     );
+    let date_text = display_save_date(saved_at(save));
     let date = elide(
-        saved_at(save),
+        &date_text,
         12.,
         FontFamily::Proportional,
         if date_width > 0. {
             date_width
         } else {
-            r.width() - 28.
+            r.width() - 56.
         },
     );
     if date_width > 0. {
@@ -515,14 +542,14 @@ fn save_row(ui: &mut Ui, save: &SaveHeader, selected: bool) -> bool {
             MUTED,
         );
         p.text(
-            r.min + vec2(16., 35.),
+            r.min + vec2(44., 35.),
             Align2::LEFT_TOP,
-            save_kind(save),
+            format!("{}  ·  {}", save_kind(save), duration(save)),
             FontId::proportional(12.),
             MUTED,
         );
     } else {
-        p.galley_with_override_text_color(r.min + vec2(16., 35.), date, MUTED);
+        p.galley_with_override_text_color(r.min + vec2(44., 35.), date, MUTED);
     }
     if hit.clicked() {
         hit.request_focus();
@@ -538,11 +565,67 @@ enum LibraryAction {
     Startup(String),
     Load(String, bool),
     Download(String),
+    OpenFolder(String),
     Cover(String),
     Mods,
 }
 
 impl Hub {
+    pub(in crate::app) fn loaded_world_badge(&mut self, ui: &mut Ui, v: &View) {
+        let active = v.game.as_ref()
+            .filter(|g| matches!(v.link, Link::Connected) && g.is_game_running == Some(true))
+            .map(|g| g.active_session_name.as_str())
+            .filter(|name| !name.trim().is_empty());
+        let key = active.map(|name| covers::key(&v.config.server, name));
+        if let Some(key) = key.as_deref() {
+            self.covers.request(&self.data_dir, key, None, ui.ctx());
+        }
+        self.covers.pump(ui.ctx());
+        let cover = key.as_ref().and_then(|k| self.covers.current.get(k)).and_then(Option::as_ref);
+        const TITLE: &str = "Loaded world";
+        // A single fixed tile, even when its asynchronously loaded screenshot
+        // arrives or a long world name replaces a short one.
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let width = ui.available_width().clamp(0., 288.);
+            if width < 92. { return; }
+            let (rect, response) = ui.allocate_exact_size(vec2(width, 46.), Sense::hover());
+            let name = active.unwrap_or("No world loaded");
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, format!("{TITLE}: {name}")));
+            let p = ui.painter_at(rect);
+            let amt = eased(ui.ctx(), response.id.with("loaded"), active.is_some());
+            p.rect_filled(rect, 10., STEEL.lerp_to_gamma(ACTIVE, amt * 0.55));
+            let portrait = if width >= 164. { (width * 0.29).min(78.) } else { 0. };
+            let info = Rect::from_min_max(rect.min + vec2(10., 0.), rect.max - vec2(8. + portrait, 0.));
+            p.text(info.left_top() + vec2(0., 6.), Align2::LEFT_TOP, TITLE, FontId::proportional(10.), ORANGE.lerp_to_gamma(MUTED, 1. - amt * 0.92));
+            let mut job = egui::text::LayoutJob::simple_singleline(name.into(), FontId::new(15., heading_font()), active.map_or(MUTED, |_| TEXT));
+            job.wrap.max_width = info.width();
+            job.wrap.max_rows = 1;
+            job.wrap.break_anywhere = true;
+            p.with_clip_rect(info).galley(info.left_top() + vec2(0., 19.), ui.fonts(|f| f.layout_job(job)), TEXT);
+            if let Some(cover) = cover.filter(|_| portrait > 0.) {
+                let art = Rect::from_min_max(pos2(rect.right() - portrait - 5., rect.top() + 5.), rect.right_bottom() - vec2(6., 5.));
+                let slant = 10.;
+                let src = cover.size_vec2();
+                let scale = ((art.width() - slant) / src.x).max(art.height() / src.y);
+                let uv = Rect::from_center_size(pos2(0.5, 0.5), vec2((art.width() - slant) / (scale * src.x), art.height() / (scale * src.y)));
+                let mut image = egui::Mesh::with_texture(cover.id());
+                for (point, uv) in [
+                    (art.left_top() + vec2(slant, 0.), uv.left_top()),
+                    (art.right_top(), uv.right_top()),
+                    (art.right_bottom() - vec2(slant, 0.), uv.right_bottom()),
+                    (art.left_bottom(), uv.left_bottom()),
+                ] {
+                    image.vertices.push(egui::epaint::Vertex { pos: point, uv, color: Color32::WHITE });
+                }
+                image.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+                p.add(egui::Shape::mesh(image));
+            }
+            response.on_hover_text(if active.is_some() && cover.is_none() {
+                format!("{name}\nNo screenshot attached. Add one in Save library → Files and preview.")
+            } else { name.to_owned() });
+        });
+    }
+
     pub(in crate::app) fn worlds(&mut self, ui: &mut Ui, v: &View, ready: bool) {
         self.covers.pump(ui.ctx());
         let online = connected(v, ready);
@@ -611,53 +694,13 @@ impl Hub {
     }
 
     fn world_library(&mut self, ui: &mut Ui, v: &View, ready: bool, online: bool) {
-        let wide = ui.available_width() >= 705.;
-        let toolbar = |ui: &mut Ui| {
-            let refresh = pill(ui, "Refresh saves", None, None, ready, false);
-            let backup = pill(
-                ui,
-                "Back up local data",
-                None,
-                None,
-                stopped(v, ready),
-                false,
-            );
+        header(ui, "Save library", "Choose a session, then select the save you want to load.", Some(Mark::Library));
+        let (refresh, backup) = ui.horizontal_wrapped(|ui| {
+            let refresh = pill(ui, "Refresh saves", Some(Mark::Refresh), None, ready, false);
+            let backup = pill(ui, "Back up local data", Some(Mark::Library), None, stopped(v, ready), false);
             (refresh, backup)
-        };
-        let (refresh, backup) = if wide {
-            ui.horizontal_top(|ui| {
-                ui.vertical(|ui| {
-                    header(
-                        ui,
-                        "Save library",
-                        "Browse sessions and pick a restore point.",
-                        None,
-                    )
-                });
-                right_row(ui, 57., |ui| {
-                    // On this row the available space is measured from the right.
-                    let backup = pill(
-                        ui,
-                        "Back up local data",
-                        None,
-                        None,
-                        stopped(v, ready),
-                        false,
-                    );
-                    let refresh = pill(ui, "Refresh saves", None, None, ready, false);
-                    (refresh, backup)
-                })
-            })
-            .inner
-        } else {
-            header(
-                ui,
-                "Save library",
-                "Browse sessions and pick a restore point.",
-                None,
-            );
-            ui.horizontal_wrapped(toolbar).inner
-        };
+        }).inner;
+        ui.add_space(8.);
         if refresh {
             self.send(Action::Worlds);
         }
@@ -693,11 +736,11 @@ impl Hub {
         let mut selection = self.selected_save.clone();
         let prior = selection.clone();
         let key = ui.make_persistent_id("expanded-world-session");
-        let mut expanded = ui
-            .data(|d| d.get_temp::<String>(key))
-            .filter(|name| sessions.iter().any(|s| s.session_name == *name))
-            .or_else(|| selection.as_ref().map(|p| p.0.clone()))
-            .or_else(|| sessions.first().map(|s| s.session_name.clone()));
+        let mut expanded = match ui.data(|d| d.get_temp::<Option<String>>(key)) {
+            Some(None) => None,
+            Some(Some(name)) if sessions.iter().any(|s| s.session_name == name) => Some(name),
+            _ => selection.as_ref().map(|p| p.0.clone()).or_else(|| sessions.first().map(|s| s.session_name.clone())),
+        };
         let intent = std::cell::RefCell::new(LibraryAction::None);
         let picked = prior.as_ref().and_then(|(s, n)| {
             sessions
@@ -720,10 +763,12 @@ impl Hub {
                         ui.label(display("No server sessions yet", 17.));
                         muted(
                             ui,
-                            if online {
-                                "Refresh saves, create a world or import a save to get started."
+                            if online && v.sessions.is_none() {
+                                "Reading the server's sessions. If they don't appear, select Refresh saves or check Logs."
+                            } else if online {
+                                "Create a world or import a save to get started."
                             } else {
-                                "Start and connect to the server to see its sessions here."
+                                "Start and connect to browse server sessions. Local save files remain on disk."
                             },
                         );
                     });
@@ -732,78 +777,82 @@ impl Hub {
                     let name = &session.session_name;
                     let open = expanded.as_ref() == Some(name);
                     panel(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(display(name, 17.));
-                            if Some(name.as_str()) == active {
-                                tag(ui, "Active", GREEN);
-                            }
-                            if Some(name.as_str()) == startup {
-                                tag(ui, "Startup session", MUTED);
-                            }
-                        });
                         let count = session.save_headers.len();
-                        if open {
-                            ui.add_space(10.);
-                            if ui.available_width() > 390. {
-                                split_meta(ui, "Save", "Saved");
+                        let id = ui.make_persistent_id(("session-body", name));
+                        let mut body = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, open);
+                        let mut shown = open;
+                        let (r, hit) = ui.allocate_exact_size(vec2(ui.available_width(), 51.), Sense::click());
+                        hit.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, name.as_str()));
+                        if hit.clicked() {
+                            shown = !open;
+                            expanded = shown.then(|| name.clone());
+                            if shown {
+                                selection = session.save_headers.first().map(|s| (name.clone(), s.save_name.clone()));
                             }
-                            for (i, save) in session.save_headers.iter().enumerate() {
-                                if i > 0 {
-                                    ui.separator();
-                                }
-                                let selected = selection
-                                    .as_ref()
-                                    .is_some_and(|p| p.0 == *name && p.1 == save.save_name);
-                                if ui
-                                    .push_id((&name, &save.save_name, i), |ui| {
-                                        save_row(ui, save, selected)
-                                    })
-                                    .inner
-                                {
-                                    selection = Some((name.clone(), save.save_name.clone()));
-                                }
-                            }
-                            ui.add_space(8.);
-                            ui.horizontal_wrapped(|ui| {
-                                muted(
-                                    ui,
-                                    format!(
-                                        "{count} {} in this session",
-                                        if count == 1 { "save" } else { "saves" }
-                                    ),
-                                );
-                                if Some(name.as_str()) != startup
-                                    && pill(ui, "Use at startup", None, None, online, false)
-                                {
-                                    *intent.borrow_mut() = LibraryAction::Startup(name.clone());
-                                }
-                            });
-                        } else {
-                            ui.horizontal_wrapped(|ui| {
-                                muted(
-                                    ui,
-                                    format!(
-                                        "{count} {}",
-                                        if count == 1 { "save" } else { "saves" }
-                                    ),
-                                );
-                                if pill(ui, "View saves ›", None, None, true, false) {
-                                    expanded = Some(name.clone());
-                                    if let Some(save) = session.save_headers.first() {
+                        }
+                        let p = ui.painter_at(r);
+                        let hot = eased(ui.ctx(), hit.id.with("hot"), hit.hovered() || hit.has_focus());
+                        p.rect_filled(r, 8., WELL.lerp_to_gamma(CONTROL, hot));
+                        Mark::Library.paint(&p, r.left_center() + vec2(18., 0.), ORANGE);
+                        let head = p.with_clip_rect(Rect::from_min_max(r.min + vec2(34., 0.), r.max - vec2(25., 0.)));
+                        head.text(r.min + vec2(34., 5.), Align2::LEFT_TOP, name, FontId::new(16., heading_font()), TEXT);
+                        let mut desc = format!("{count} {}", if count == 1 { "save" } else { "saves" });
+                        if Some(name.as_str()) == active { desc.push_str("  ·  Current world"); }
+                        if Some(name.as_str()) == startup { desc.push_str("  ·  Loads at startup"); }
+                        head.text(r.min + vec2(34., 29.), Align2::LEFT_TOP, desc, FontId::proportional(12.), MUTED);
+                        body.set_open(shown);
+                        let reveal = body.openness(ui.ctx());
+                        let center = r.right_center() - vec2(14., 0.);
+                        let spin = egui::emath::Rot2::from_angle(reveal * std::f32::consts::FRAC_PI_2);
+                        p.add(egui::Shape::line([vec2(-2., -4.), vec2(2., 0.), vec2(-2., 4.)].map(|v| center + spin*v).to_vec(), Stroke::new(1.6_f32, ORANGE)));
+                        hit.on_hover_text(name);
+                        body.show_body_unindented(ui, |ui| {
+                            if !shown || reveal < 1. { ui.disable(); }
+                            ui.add_space(5.);
+                            let mut draw_saves = |ui: &mut Ui| {
+                                for (i, save) in session.save_headers.iter().enumerate() {
+                                    let selected = selection.as_ref().is_some_and(|p| p.0 == *name && p.1 == save.save_name);
+                                    if ui.push_id((&name, &save.save_name, i), |ui| save_row(ui, save, selected)).inner {
                                         selection = Some((name.clone(), save.save_name.clone()));
                                     }
                                 }
-                            });
-                        }
+                            };
+                            if count > 4 {
+                                egui::ScrollArea::vertical().id_salt(("restore-points",name)).max_height(245.).show(ui, draw_saves);
+                            } else { draw_saves(ui); }
+                            if count == 0 { muted(ui, "This session has no saves yet."); }
+                            ui.add_space(6.);
+                            let mut auto_load = startup == Some(name.as_str());
+                            if ui.add_enabled(online && count > 0, egui::Checkbox::new(
+                                &mut auto_load, "Load latest save at server startup")).changed() {
+                                *intent.borrow_mut() = LibraryAction::Startup(if auto_load { name.clone() } else { String::new() });
+                            }
+                        });
                     });
                     ui.add_space(9.);
                 }
             },
             |ui| {
                 panel(ui, |ui| {
-                    ui.label(display("Selected save", 17.));
+                    Mark::File.labelled(ui, "Selected save", 17., 17.);
                     if let Some((session, save)) = picked {
-                        let next = self.world_save_details(ui, v, session, save, online);
+                        let stamp = ui.make_persistent_id("save-details-transition");
+                        let now = ui.input(|input| input.time);
+                        let since = ui.data_mut(|d| {
+                            let since = match d.get_temp::<(String, String, f64)>(stamp) {
+                                Some((s, n, t)) if s == session.session_name && n == save.save_name => t,
+                                None => now - 1.,
+                                _ => now,
+                            };
+                            d.insert_temp(stamp, (session.session_name.clone(), save.save_name.clone(), since));
+                            since
+                        });
+                        let amount = if self.reduced_motion { 1. } else { ((now - since) / 0.17).clamp(0., 1.) as f32 };
+                        if amount < 1. { ui.ctx().request_repaint(); }
+                        let next = ui.scope(|ui| {
+                            ui.multiply_opacity(0.40 + 0.60 * amount);
+                            self.world_save_details(ui, v, session, save, online)
+                        }).inner;
                         if !matches!(next, LibraryAction::None) {
                             *intent.borrow_mut() = next;
                         }
@@ -818,18 +867,31 @@ impl Hub {
             ui.ctx().request_repaint();
         }
         self.selected_save = selection;
-        if let Some(expanded) = expanded {
-            ui.data_mut(|d| d.insert_temp(key, expanded));
-        }
+        ui.data_mut(|d| d.insert_temp(key, expanded));
         match intent.into_inner() {
             LibraryAction::None => {}
-            LibraryAction::Startup(name) => self.ask("Set startup session?", format!("Use {name} next time the server starts."), "Set startup session", Action::AutoLoad(name)),
+            LibraryAction::Startup(name) if name.is_empty() => self.ask(
+                "Stop loading a world automatically?",
+                "On the next server start, choose a world manually. Existing saves are not changed.",
+                "Turn off auto-load",
+                Action::AutoLoad(name),
+            ),
+            LibraryAction::Startup(name) => self.ask(
+                "Load the latest save at startup?",
+                format!("When the server starts, Satisfactory will load the most recent save from {name}."),
+                "Enable auto-load", Action::AutoLoad(name)),
             LibraryAction::Load(name, advanced) => self.ask("Load this save?", format!("{name} will replace the active session. The API may pause while the world loads."), "Load save", Action::Load { name, advanced }),
             LibraryAction::Download(name) => {
                 let stem = name.rsplit_once('.').filter(|(_, ext)| ext.eq_ignore_ascii_case("sav")).map_or(name.as_str(), |(name, _)| name);
                 let filename = format!("{}.sav", files::save_name(stem).unwrap_or("server-save"));
                 if let Some(path) = save_dialog(&filename) {
                     self.ask("Download save?", path.display().to_string(), "Download", Action::Download { name, path });
+                }
+            }
+            LibraryAction::OpenFolder(name) => {
+                if let Err(error) = Self::open_world_save_folder(v, &name) {
+                    self.input_error = error.to_string();
+                    self.feedback_open = true;
                 }
             }
             LibraryAction::Cover(name) => {
@@ -888,6 +950,22 @@ impl Hub {
                 },
             );
         }
+    }
+
+    fn open_world_save_folder(v: &View, name: &str) -> anyhow::Result<()> {
+        let installed = v.config.server.join("FactoryGame/Saved");
+        let file = crate::api::local_save_location(&[&v.config.saved, &installed], name)?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            std::process::Command::new("explorer.exe")
+                .raw_arg(format!("/select,\"{}\"", file.display())).spawn()?;
+        }
+        #[cfg(not(windows))]
+        std::process::Command::new("xdg-open")
+            .arg(file.parent().ok_or_else(|| anyhow::anyhow!("Save has no containing folder"))?)
+            .spawn()?;
+        Ok(())
     }
 
     fn world_save_details(
@@ -953,19 +1031,28 @@ impl Hub {
         ui.add_space(13.);
         let mut action = LibraryAction::None;
         ui.horizontal_wrapped(|ui| {
-            if pill(ui, "Load save", None, None, online, true) {
+            if pill(ui, "Load save", Some(Mark::Play), None, online, true) {
                 action = LibraryAction::Load(
                     save.save_name.clone(),
                     save.is_creative_mode_enabled.unwrap_or(false),
                 );
             }
-            if pill(ui, "Download as…", None, None, online, false) {
-                action = LibraryAction::Download(save.save_name.clone());
-            }
         });
-        if pill(ui, "Choose session picture ›", None, None, true, false) {
-            action = LibraryAction::Cover(session.session_name.clone());
-        }
+        ui.add_space(5.);
+        disclosure(ui, ("save-file-actions", session.session_name.as_str()), "Files and preview", false, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if pill(ui, "Export .sav", Some(Mark::Download), None, online, false) {
+                    action = LibraryAction::Download(save.save_name.clone());
+                }
+                if pill(ui, "Open folder", Some(Mark::Folder), None, true, false) {
+                    action = LibraryAction::OpenFolder(save.save_name.clone());
+                }
+                if pill(ui, "Choose screenshot", Some(Mark::Picture), None, true, false) {
+                    action = LibraryAction::Cover(session.session_name.clone());
+                }
+            });
+            muted(ui, "The game server does not send a save thumbnail. You can attach a screenshot to this session.");
+        });
         if let Some(message) = &self.covers.notice {
             muted(ui, message);
         }
@@ -1293,16 +1380,6 @@ impl Hub {
     }
 }
 
-fn tag(ui: &mut Ui, label: &str, ink: Color32) {
-    Frame::new()
-        .fill(STEEL.lerp_to_gamma(ink, 0.11))
-        .corner_radius(7)
-        .inner_margin(Margin::symmetric(8, 4))
-        .show(ui, |ui| {
-            ui.label(RichText::new(label).color(ink).size(11.).strong());
-        });
-}
-
 fn save_file_picker(
     ui: &mut Ui,
     name: Option<&str>,
@@ -1611,6 +1688,46 @@ mod tests {
     }
 
     #[test]
+    fn loaded_badge_only_paints_the_linked_session_image_without_resizing() {
+        let mut s = Screen::new(900.);
+        super::super::power_preview::world(&mut s.view, true);
+        let k = covers::key(&s.view.config.server, "Copper Works");
+        let tex = s.ctx.load_texture("test screenshot",
+            egui::ColorImage::new([12, 8], ORANGE), egui::TextureOptions::LINEAR);
+        let image = tex.id();
+        s.hub.covers.current.insert(k.clone(), Some(tex));
+        let mut paint = |time: f64| s.ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 320.))),
+            time: Some(time),
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.horizontal(|ui| s.hub.loaded_world_badge(ui, &s.view));
+            });
+        });
+        let with = paint(1.);
+        drop(paint);
+        s.hub.covers.current.insert(k, None);
+        let without = s.ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 320.))),
+            time: Some(1.5),
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.horizontal(|ui| s.hub.loaded_world_badge(ui, &s.view));
+            });
+        });
+        let text = |out: &egui::FullOutput| out.shapes.iter().find_map(|item| match &item.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Copper Works" => Some(t.pos),
+            _ => None,
+        });
+        assert!(text(&with).is_some());
+        assert_eq!(text(&with), text(&without));
+        assert!(with.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Mesh(m) if m.texture_id == image)));
+        assert!(!without.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Mesh(m) if m.texture_id == image)));
+    }
+
+    #[test]
     fn library_selects_real_save_and_keeps_details_in_viewport_lanes() {
         for width in [360.0, 1034.0] {
             let mut s = Screen::new(width);
@@ -1626,7 +1743,12 @@ mod tests {
             assert!(matches!(&s.hub.confirm.as_ref().unwrap().action,
                 Action::Load { name, advanced: false } if name == "Coast earlier"));
             s.hub.confirm = None;
-            s.click("View saves ›");
+            assert!(!s.labels.iter().any(|(n, _)| n == "Export .sav"));
+            s.click("Files and preview");
+            s.frame_after(0.3, Vec::new());
+            assert!(s.labels.iter().any(|(n, _)| n == "Export .sav"));
+            s.click("Steel Ridge");
+            s.frame_after(0.3, Vec::new());
             assert!(s.labels.iter().any(|(name, _)| name == "Ridge main"));
         }
     }

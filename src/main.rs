@@ -14,6 +14,17 @@ mod server_ownership;
 mod steam;
 mod worker;
 
+fn native_options(viewport: eframe::egui::ViewportBuilder) -> eframe::NativeOptions {
+    eframe::NativeOptions {
+        viewport,
+        // Windowed Windows OpenGL can spend substantial CPU waiting in a
+        // synchronized buffer swap, particularly on non-active desktops.
+        // Keep presentation event-driven; telemetry has its own paced timer.
+        vsync: !cfg!(windows) || std::env::var_os("SATISHOST_FORCE_VSYNC").is_some(),
+        ..Default::default()
+    }
+}
+
 fn main() -> eframe::Result<()> {
     // The separate preview mode never creates a worker, installs packages,
     // opens network ports, or resolves any existing server paths.
@@ -43,10 +54,7 @@ fn main() -> eframe::Result<()> {
             Some(icon) => viewport.with_icon(icon),
             None => viewport,
         };
-        let options = eframe::NativeOptions {
-            viewport,
-            ..Default::default()
-        };
+        let options = native_options(viewport);
         return eframe::run_native(
             "SatisHost · Polish preview",
             options,
@@ -79,6 +87,7 @@ fn main() -> eframe::Result<()> {
         .any(|arg| arg == "--prepare-steamcmd");
     #[cfg(windows)]
     let start_hidden = !prepare_steam
+        && app::close_to_tray_enabled(&data)
         && data.join("window-seen.json").is_file()
         && !std::env::args_os().skip(1).any(|arg| arg == "--show");
     #[cfg(windows)]
@@ -96,10 +105,7 @@ fn main() -> eframe::Result<()> {
         Some(icon) => viewport.with_icon(icon),
         None => viewport,
     };
-    let options = eframe::NativeOptions {
-        viewport,
-        ..Default::default()
-    };
+    let options = native_options(viewport);
     eframe::run_native(
         "SatisHost",
         options,

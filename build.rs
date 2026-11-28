@@ -1,8 +1,13 @@
-use std::{env, fs, path::PathBuf, process::Command};
+mod build_version;
+
+use std::{env, fs, path::Path, path::PathBuf, process::Command};
 
 fn main() {
     const ICON: &str = "packaging/setup/resources/app.ico";
     println!("cargo:rerun-if-changed={ICON}");
+    let (version, numbers) = build_version::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")), env!("CARGO_PKG_VERSION"),
+    );
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
         || env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc")
         || !cfg!(windows)
@@ -25,13 +30,11 @@ fn main() {
     let resource = out.join("satishost.res");
     // Resolve the asset relative to the package, without embedding a physical
     // path (or a duplicate of the asset) into the repository.
-    let version = env!("CARGO_PKG_VERSION");
-    let numbers = version.split('.').collect::<Vec<_>>().join(",");
     let rcinfo = format!(
         r#"101 ICON "{ICON}"
 1 VERSIONINFO
- FILEVERSION {numbers},0
- PRODUCTVERSION {numbers},0
+ FILEVERSION {numbers}
+ PRODUCTVERSION {numbers}
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0
  FILEOS 0x40004L

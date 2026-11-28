@@ -132,6 +132,71 @@ pub(super) fn card(ui: &mut egui::Ui, draw: impl FnOnce(&mut egui::Ui)) {
         });
 }
 
+/// Paint both surfaces to the measured height of the taller card in this frame.
+/// No cached height, second render pass, or moving controls on state changes.
+fn paired_cards<T>(
+    hub: &mut T, ui: &mut egui::Ui, split: f32,
+    left: impl FnOnce(&mut T, &mut egui::Ui),
+    right: impl FnOnce(&mut T, &mut egui::Ui),
+) {
+    let gap = ui.spacing().item_spacing.x;
+    let width = (ui.available_width() - gap).max(2.);
+    let lw = (width * split).floor();
+    let rw = width - lw;
+    let painter = ui.painter().clone();
+    let backgrounds = [painter.add(egui::Shape::Noop), painter.add(egui::Shape::Noop)];
+    let cells = ui.horizontal_top(|ui| {
+        let layout = egui::Layout::top_down(egui::Align::Min);
+        let l = ui.allocate_ui_with_layout(egui::vec2(lw, 0.), layout, |ui| {
+            ui.set_width(lw); left(hub, ui);
+        }).response.rect;
+        let r = ui.allocate_ui_with_layout(egui::vec2(rw, 0.), layout, |ui| {
+            ui.set_width(rw); right(hub, ui);
+        }).response.rect;
+        [l, r]
+    }).inner;
+    let bottom = cells[0].bottom().max(cells[1].bottom());
+    for (id, mut cell) in backgrounds.into_iter().zip(cells) {
+        cell.max.y = bottom;
+        painter.set(id, egui::Shape::rect_filled(cell, 12., STEEL));
+    }
+}
+
+/// Use the widest badge label for a stable one-line pill across the entire
+/// server lifecycle. If the column is narrow, move the whole badge to its
+/// own line rather than wrapping individual letters or pushing the row wider.
+fn power_status_header(ui: &mut egui::Ui, glyph: Glyph, state: &str, tint: Color32) {
+    let font = FontId::new(12., heading_font());
+    let longest = ui.painter().layout_no_wrap("Unavailable".into(), font.clone(), tint).size().x;
+    let badge_width = (longest + 40.).ceil();
+    let heading_width = ui.painter().layout_no_wrap(
+        "Power control".into(), FontId::new(13., heading_font()), MUTED).size().x;
+    let show_badge = |ui: &mut egui::Ui| {
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(badge_width.min(ui.available_width().max(1.)), 23.), egui::Sense::hover());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, state));
+        let p = ui.painter_at(rect);
+        p.rect_filled(rect, 7., tint.gamma_multiply(0.18));
+        let roomy = rect.width() >= badge_width - 1.;
+        let offset = if roomy { 30. } else { 5. };
+        let label = p.layout_no_wrap(state.to_owned(), font.clone(), tint);
+        let text_x = rect.left() + offset;
+        if roomy {
+            let baseline = dashboard_art::optical_for_galley(&p, &label);
+            glyph.paint(&p, egui::pos2(rect.left() + 15., rect.center().y + baseline), 16., 255);
+        }
+        p.galley(egui::pos2(text_x, rect.center().y - label.size().y * 0.5), label, tint);
+    };
+    let heading = |ui: &mut egui::Ui| {
+        ui.add(egui::Label::new(display("Power control", 13.).color(MUTED)).truncate());
+    };
+    if ui.available_width() >= heading_width + ui.spacing().item_spacing.x + badge_width + 4. {
+        ui.horizontal(|ui| { heading(ui); show_badge(ui); });
+    } else {
+        heading(ui);
+        show_badge(ui);
+    }
+}
+
 fn metric(ui: &mut egui::Ui, label: &str, value: &str) {
     ui.label(RichText::new(label).size(13.).color(MUTED));
     ui.add(egui::Label::new(display(value, 21.0)).truncate())
@@ -196,11 +261,17 @@ impl Hub {
             return;
         }
         let game = v.game.as_ref();
-        let missing = "\u{2014}";
-        let session = game
+        self.covers.pump(ui.ctx());
+        let active_session = game
+            .filter(|g| g.is_game_running != Some(false))
             .map(|g| g.active_session_name.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(missing);
+            .filter(|name| !name.trim().is_empty());
+        let world_cover = active_session.and_then(|name| {
+            let key = super::covers::key(&v.config.server, name);
+            self.covers.request(&self.data_dir, &key, None, ui.ctx());
+            self.covers.current.get(&key).and_then(Option::as_ref).cloned()
+        });
+        let missing = "\u{2014}";
         let players = game
             .and_then(|g| {
                 g.num_connected_players.map(|p| {
@@ -223,10 +294,10 @@ impl Hub {
                     this.controls(ui, v, ready);
                 });
         };
-        let readings = |ui: &mut egui::Ui| {
+        let readings = |this: &mut Hub, ui: &mut egui::Ui| {
             card(ui, |ui| {
                 if ui.ctx().screen_rect().width() >= 1070. {
-                    ui.set_min_height(133.);
+                    ui.set_min_height(135.);
                 }
                 ui.horizontal_wrapped(|ui| {
                     dashboard_art::title(ui, Glyph::metrics, "Live overview", 17.);
@@ -274,23 +345,30 @@ impl Hub {
                         }
                     }
                 });
+                ui.add_space(7.);
+                ui.columns(2, |cells| {
+                    let cpu = v.resource_use.and_then(|sample| sample.cpu_percent)
+                        .map_or_else(|| missing.to_owned(), |percent| format!("{percent:.1}%"));
+                    let ram = v.resource_use
+                        .map_or_else(|| missing.to_owned(), |sample| format!("{:.2} GiB", sample.working_set_bytes as f64 / 1_073_741_824.));
+                    let now = Instant::now();
+                    for (cell, (label, value, is_cpu, tip)) in cells.iter_mut().zip([
+                        ("Server CPU", &cpu, true, "Share of this PC's CPU used by the server process tree."),
+                        ("Server RAM", &ram, false, "Physical memory used by the server process tree."),
+                    ]) {
+                        cell.scope(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.;
+                            metric(ui, label, value);
+                            this.history.resource_plot(ui, is_cpu, now, this.reduced_motion);
+                        }).response.on_hover_text(tip);
+                    }
+                });
             });
         };
         let wide = ui.available_width() >= 820.;
         let paired_power = ui.available_width() >= 840.;
         if paired_power {
-            let left = (ui.available_width() - ui.spacing().item_spacing.x) * 0.59;
-            ui.horizontal_top(|ui| {
-                ui.allocate_ui_with_layout(
-                    Vec2::new(left, 0.),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.set_max_width(left);
-                        command(self, ui);
-                    },
-                );
-                ui.vertical(|ui| readings(ui));
-            });
+            paired_cards(self, ui, 0.56, command, readings);
         } else {
             command(self, ui);
         }
@@ -304,38 +382,56 @@ impl Hub {
                 if show_world_start {
                     this.next_world(ui, v);
                 } else {
-                    let label = if session == missing {
-                        "No active world reported"
-                    } else {
-                        session
-                    };
-                    ui.add(egui::Label::new(display(label, 20.)).truncate())
-                        .on_hover_text(label);
+                    let label = active_session.unwrap_or("No active world");
+                    ui.add_space(5.);
+                    ui.horizontal(|ui| {
+                        let photo_width = (ui.available_width() * 0.32).clamp(56., 134.);
+                        let size = egui::vec2(photo_width, photo_width * 0.56);
+                        if let Some(cover) = &world_cover {
+                            let image = cover.size_vec2();
+                            let crop = (image.y / image.x) * (size.x / size.y);
+                            let uv = egui::vec2(crop.min(1.), (1. / crop).min(1.)) * 0.5;
+                            ui.add(egui::Image::new(cover)
+                                .uv(egui::Rect::from_min_max(egui::pos2(0.5, 0.5) - uv, egui::pos2(0.5, 0.5) + uv))
+                                .fit_to_exact_size(size).corner_radius(8))
+                                .on_hover_text("Photo Mode screenshot for this session");
+                        } else {
+                            let (slot, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                            ui.painter().rect_filled(slot, 8., WELL);
+                            Glyph::worlds.paint(ui.painter(), slot.center(), (size.y * 0.64).min(36.), 210);
+                        }
+                        ui.vertical(|ui| {
+                            ui.add(egui::Label::new(display(label, 20.)).truncate()).on_hover_text(label);
+                            let desc = if world_cover.is_some() { "Session screenshot" }
+                                else if active_session.is_some() { "No screenshot linked" }
+                                else { "Waiting for a running session" };
+                            ui.add(egui::Label::new(RichText::new(desc).color(MUTED).size(12.)).truncate()).on_hover_text(desc);
+                        });
+                    });
                     ui.add_space(4.);
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(ui.available_width(), 30.),
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            if button(ui, true, "Open worlds") {
-                                this.go(Page::Worlds);
-                            }
-                        },
-                    );
+                    ui.horizontal_wrapped(|ui| {
+                        if button(ui, true, "Open worlds") {
+                            this.worlds_tab = WorldsTab::Library;
+                            this.go(Page::Worlds);
+                        }
+                        if let Some(name) = active_session
+                            && button(ui, true, if world_cover.is_some() { "Change photo" } else { "Add screenshot" })
+                            && let Some(path) = pages::open_dialog("Game screenshot", &["png", "jpg", "jpeg"]) {
+                            this.covers.request(&this.data_dir, &super::covers::key(&v.config.server, name), Some(path), ui.ctx());
+                        }
+                    });
                 }
             });
         };
         if ui.available_width() >= 645. {
-            ui.columns(2, |cells| {
-                self.overview_join(&mut cells[0], v, ready);
-                world(self, &mut cells[1]);
-            });
+            paired_cards(self, ui, 0.5, |hub, ui| hub.overview_join(ui, v, ready), world);
         } else {
             self.overview_join(ui, v, ready);
             world(self, ui);
         }
         ui.add_space(4.);
         if !paired_power {
-            readings(ui);
+            readings(self, ui);
         }
         let history = |this: &mut Hub, ui: &mut egui::Ui| {
             card(ui, |ui| {
@@ -372,10 +468,7 @@ impl Hub {
             });
         };
         if wide {
-            ui.columns(2, |cells| {
-                history(self, &mut cells[0]);
-                activity(self, &mut cells[1]);
-            });
+            paired_cards(self, ui, 0.5, history, activity);
         } else {
             history(self, ui);
             activity(self, ui);
@@ -407,12 +500,15 @@ impl Hub {
             disclosure(
                 ui,
                 "server-install",
-                "Installation and query details",
+                "Connection and installation details",
                 false,
                 |ui| {
-                    muted(ui, "CPU and memory usage are not collected.");
+                    ui.add_space(5.);
+                    dashboard_art::title(ui, Glyph::join, "Server connection", 15.);
                     muted(ui, super::network::management_label(v));
                     connection_facts(ui, v);
+                    ui.add_space(8.);
+                    dashboard_art::title(ui, Glyph::install, "Installation and process", 15.);
                     muted(
                         ui,
                         format!(
@@ -721,33 +817,7 @@ impl Hub {
                 power::Position::Tripped => "Faulted",
                 power::Position::Unavailable => "Unavailable",
             };
-            ui.horizontal(|ui| {
-                ui.label(display("Power control", 13.).color(MUTED));
-                Frame::new()
-                    .fill(tint.gamma_multiply(0.14))
-                    .corner_radius(8)
-                    .inner_margin(Margin::symmetric(6, 2))
-                    .show(ui, |ui| {
-                        let badge = ui.available_width().min(87.);
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(badge, 20.),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                let font = FontId::new(12., heading_font());
-                                dashboard_art::labelled_icon(
-                                    ui,
-                                    18.,
-                                    font,
-                                    state,
-                                    tint,
-                                    |ui, center| {
-                                        glyph.paint(ui.painter(), center, 18., 255);
-                                    },
-                                );
-                            },
-                        );
-                    });
-            });
+            power_status_header(ui, glyph, state, tint);
             ui.add(egui::Label::new(display(title, 22.)).truncate())
                 .on_hover_text(detail);
             let hint = this.power.explanation(ui.ctx()).unwrap_or(match position {
@@ -804,7 +874,7 @@ impl Hub {
         // Stopping, or Faulted. A viewport resize alone changes the mode.
         let response = ui
             .allocate_ui_with_layout(
-                Vec2::new(width, if inline { 145. } else { 266. }),
+                Vec2::new(width, if inline { 170. } else { 317. }),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     if inline {
@@ -852,5 +922,70 @@ fn connection_facts(ui: &mut egui::Ui, v: &View) {
             );
             ui.label(mono(detail).color(if known { TEXT } else { MUTED }));
         });
+    }
+}
+
+
+#[cfg(test)]
+mod dashboard_layout_tests {
+    use super::*;
+    #[test]
+    fn power_badge_never_splits_or_changes_height_with_status() {
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        for width in [143., 180., 238., 320.] {
+            let mut prior: Option<f32> = None;
+            for state in ["Offline", "Starting", "Stopping", "Unavailable"] {
+                let frame = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 200.))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            power_status_header(ui, Glyph::offline, state, ORANGE);
+                        });
+                    },
+                );
+                let found = frame.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == state => Some((t, s.clip_rect)),
+                    _ => None,
+                }).expect("full status label is visible");
+                assert_eq!(found.0.galley.rows.len(), 1);
+                let text = found.0.visual_bounding_rect();
+                assert!(text.right() <= found.1.right() + 0.5);
+                assert!(text.right() <= width);
+                if let Some(y) = prior {
+                    assert!((found.0.pos.y - y).abs() < 0.5);
+                }
+                prior = Some(found.0.pos.y);
+            }
+        }
+    }
+
+    #[test]
+    fn unequal_live_content_still_has_a_common_card_baseline() {
+        let ctx = egui::Context::default();
+        for (w, tall) in [(640., 72.), (960., 155.)] {
+            let frame = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, 500.))),
+                ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    paired_cards(&mut (), ui, 0.56,
+                        |_, ui| { ui.set_min_height(38.); },
+                        |_, ui| { ui.set_min_height(tall); });
+                });
+            });
+            let cards: Vec<_> = frame.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.fill == STEEL && r.corner_radius.nw == 12 => Some(r.rect),
+                _ => None
+            }).collect();
+            assert_eq!(cards.len(), 2);
+            assert_eq!(cards[0].top(), cards[1].top());
+            assert_eq!(cards[0].bottom(), cards[1].bottom());
+            assert!(cards[0].right() < cards[1].left());
+            assert!(cards[1].right() <= w);
+        }
     }
 }

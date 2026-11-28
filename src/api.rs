@@ -704,6 +704,28 @@ pub struct GameState {
     pub is_game_paused: Option<bool>,
 }
 
+/// Commands exposed by the diagnostic console. Keep privilege changes,
+/// stateful server administration and shell-like input out of this path.
+pub(crate) const DIAGNOSTIC_COMMANDS: [&str; 8] = [
+    "stat fps", "stat unit", "stat net", "stat none",
+    "stat levels", "stat game", "stat memory", "stat help",
+];
+
+pub(crate) fn diagnostic_index(command: &str) -> Option<usize> {
+    let command = command.trim();
+    DIAGNOSTIC_COMMANDS
+        .iter()
+        .position(|allowed| allowed.eq_ignore_ascii_case(command))
+}
+
+pub(crate) fn diagnostic_accepted(response: &Value) -> Result<bool> {
+    response
+        .get("returnValue")
+        .or_else(|| response.get("ReturnValue"))
+        .and_then(Value::as_bool)
+        .context("The server did not report whether it accepted the diagnostic command")
+}
+
 pub fn game_state(api: &Api, token: &str) -> Result<GameState> {
     let value = api.call(Some(token), "QueryServerState", None)?;
     let inner = value
@@ -801,6 +823,32 @@ pub struct Sessions {
     pub sessions: Vec<Session>,
 }
 
+/// Locate an exact save from the selected server's configured save roots.
+pub fn local_save_location(roots: &[&Path], name: &str) -> Result<std::path::PathBuf> {
+    let stem = name.rsplit_once('.')
+        .filter(|(_, ext)| ext.eq_ignore_ascii_case("sav"))
+        .map_or(name, |(stem, _)| stem);
+    let filename = format!("{}.sav", crate::files::save_name(stem)?);
+    ensure!(!filename.to_ascii_lowercase().starts_with("serversettings."), "Server profile is not a world save");
+    let mut matches: Vec<std::path::PathBuf> = Vec::new();
+    for root in roots {
+        for folder in [root.join("SaveGames/server"), root.join("SaveGames")] {
+            let file = folder.join(&filename);
+            if !fs::symlink_metadata(&file).is_ok_and(|meta| meta.file_type().is_file()) {
+                continue;
+            }
+            let canonical = file.canonicalize()?;
+            let root = root.canonicalize()?;
+            ensure!(canonical.starts_with(root), "Save location is outside its configured root");
+            if !matches.iter().any(|previous| crate::files::same_path(previous, &file)) {
+                matches.push(file);
+            }
+        }
+    }
+    ensure!(matches.len() == 1, "Expected one local file for this save; found {}", matches.len());
+    Ok(matches.remove(0))
+}
+
 pub fn local_save_files(root: &Path) -> Result<Vec<(String, u64)>> {
     let mut result = Vec::new();
     for dir in [root.join("SaveGames/server"), root.join("SaveGames")] {
@@ -831,6 +879,40 @@ pub fn local_save_files(root: &Path) -> Result<Vec<(String, u64)>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn local_world_location_rejects_profiles_and_ambiguous_matches() {
+        use std::fs;
+        let temp = tempfile::tempdir().unwrap();
+        let a = temp.path().join("A");
+        let b = temp.path().join("B");
+        let sa = a.join("SaveGames/server");
+        let sb = b.join("SaveGames");
+        fs::create_dir_all(&sa).unwrap();
+        fs::create_dir_all(&sb).unwrap();
+        let target = sa.join("Copper Coast.sav");
+        fs::write(&target, b"save").unwrap();
+        assert_eq!(super::local_save_location(&[&a, &a, &b], "Copper Coast").unwrap(), target);
+        assert!(super::local_save_location(&[&a], "../Copper Coast").is_err());
+        assert!(super::local_save_location(&[&a], "ServerSettings.7777.sav").is_err());
+        fs::write(sb.join("Copper Coast.sav"), b"another save").unwrap();
+        assert!(super::local_save_location(&[&a, &b], "Copper Coast.sav").is_err());
+        assert_eq!(fs::read(target).unwrap(), b"save");
+    }
+
+    #[test]
+    fn diagnostic_console_validates_typed_commands_and_reported_success() {
+        for (i, command) in super::DIAGNOSTIC_COMMANDS.into_iter().enumerate() {
+            assert_eq!(super::diagnostic_index(command), Some(i));
+        }
+        assert_eq!(super::diagnostic_index(" STAT LEVELS "), Some(4));
+        for command in ["stat fps; quit", "stat fps\nquit", "quit", "server.GenerateAPIToken", "server.SaveGame a"] {
+            assert_eq!(super::diagnostic_index(command), None);
+        }
+        assert_eq!(super::diagnostic_accepted(&serde_json::json!({"returnValue":false})).unwrap(), false);
+        assert!(super::diagnostic_accepted(&serde_json::json!({"ReturnValue":true})).unwrap());
+        assert!(super::diagnostic_accepted(&serde_json::json!({"commandResult":""})).is_err());
+    }
+
     #[test]
     fn live_options_validate_ranges_and_do_not_write_unknown_or_weather() {
         let patch = |key: &str, value: &str| {
