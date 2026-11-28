@@ -2,7 +2,7 @@ use crate::{
     deploy::{self, ExistingInstall, Layout, MaintenanceAction, Package},
     launch, shell,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::{
     ffi::OsStr,
     mem::zeroed,
@@ -108,6 +108,8 @@ struct State {
     pkg: Option<Package>,
     existing: Option<ExistingInstall>,
     maintenance: Option<MaintenanceAction>,
+    app_update: bool,
+    reopen_at: Option<Instant>,
     remove: bool,
     remove_from_setup: bool,
     phase: Phase,
@@ -1399,7 +1401,7 @@ fn main_label(s: &State) -> &'static str {
         (Phase::Working, _) => "Working...",
         (Phase::Done, false) => "Open SatisHost",
         (Phase::Done, true) => "Close setup",
-        (Phase::Error, false) if s.server_step.is_some() => "Open installed SatisHost",
+        (Phase::Error, false) if s.server_step.is_some() || s.app_update => "Open installed SatisHost",
         (Phase::Error, false) if s.pkg.is_none() => "Close setup",
         (Phase::Error, _) => "Back to setup",
     }
@@ -1963,7 +1965,7 @@ fn removal_inventory(
 
 unsafe fn command(hwnd: HWND, s: &mut State, i: usize) {
     unsafe {
-        if s.phase == Phase::Working {
+        if s.phase == Phase::Working || (s.app_update && !matches!(i, 0 | 4 | UPDATE)) {
             return;
         }
         let mut focus_back = false;
@@ -2086,6 +2088,7 @@ unsafe fn command(hwnd: HWND, s: &mut State, i: usize) {
                     let src = action_package(s.remove, s.pkg.as_ref().map(|p| p.src.clone()));
                     let (desk, menu, server) =
                         (s.desk, s.menu, !s.remove && s.server && requested.is_none());
+                    let app_update = s.app_update;
                     let inventory = s.inventory.as_ref().filter(|_| s.cleanup).cloned();
                     let purge = s
                         .purge
@@ -2118,6 +2121,9 @@ unsafe fn command(hwnd: HWND, s: &mut State, i: usize) {
                                     let _ = tx.send(Msg::Progress(value));
                                 };
                                 if let Some(action) = requested {
+                                    if app_update {
+                                        wait_for_hub_exit(&l.dir)?;
+                                    }
                                     deploy::maintain(&p, &l, action, &mut progress)
                                 } else {
                                     deploy::install(&p, &l, desk, menu, &mut progress)
@@ -2153,7 +2159,7 @@ unsafe fn command(hwnd: HWND, s: &mut State, i: usize) {
                     DestroyWindow(hwnd);
                     return;
                 }
-                Phase::Error if s.server_step.is_some() && !s.remove => {
+                Phase::Error if (s.server_step.is_some() || s.app_update) && !s.remove => {
                     if let Err(e) = launch(&s.l.dir, false, false) {
                         s.note = format!("Could not open the installed hub. {e:#}");
                     } else {
@@ -2381,6 +2387,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                         Ok(warnings) => {
                             s.phase = Phase::Done;
                             s.note = warnings.join(" ");
+                            if s.app_update {
+                                s.reopen_at = Some(now + Duration::from_millis(650));
+                            }
                         }
                         Err(e) => {
                             s.phase = Phase::Error;
@@ -2402,6 +2411,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                         } else {
                             DestroyWindow(hwnd);
                         }
+                    }
+                }
+                if s.reopen_at.is_some_and(|at| now >= at) {
+                    s.reopen_at = None;
+                    if let Err(error) = launch(&s.l.dir, false, false) {
+                        s.phase = Phase::Error;
+                        s.note = format!("Updated, but could not reopen SatisHost. {error:#}");
+                        sync(hwnd, s);
+                    } else {
+                        DestroyWindow(hwnd);
+                        return 0;
                     }
                 }
                 observe_page(s, Instant::now());
@@ -2491,7 +2511,28 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         }
     }
 }
+pub(crate) fn wait_for_hub_exit(dir: &std::path::Path) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        match deploy::preflight_idle(dir) {
+            Ok(()) => return Ok(()),
+            Err(error) if Instant::now() >= deadline => {
+                return Err(error.context("SatisHost did not close. No update was installed."));
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(150)),
+        }
+    }
+}
+
 pub fn run(l: Layout, pkg: Option<Package>, remove: bool, error: Option<String>) -> Result<()> {
+    run_inner(l, pkg, remove, error, false)
+}
+
+pub fn run_app_update(l: Layout, pkg: Package) -> Result<()> {
+    run_inner(l, Some(pkg), false, None, true)
+}
+
+fn run_inner(l: Layout, pkg: Option<Package>, remove: bool, error: Option<String>, app_update: bool) -> Result<()> {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let class = ww("SatisHostNativeInstaller1");
@@ -2508,6 +2549,10 @@ pub fn run(l: Layout, pkg: Option<Package>, remove: bool, error: Option<String>)
         } else {
             None
         };
+        if app_update {
+            let existing = existing.as_ref().context("No managed SatisHost installation found.")?;
+            ensure!(existing.update_reason.is_none(), "{}", existing.update_reason.unwrap_or_default());
+        }
         let selected = |folder: &std::path::Path| {
             existing.is_none()
                 || shell::points_to(&folder.join("SatisHost.lnk"), &l.dir.join("SatisHost.exe"))
@@ -2540,6 +2585,8 @@ pub fn run(l: Layout, pkg: Option<Package>, remove: bool, error: Option<String>)
             pkg,
             existing,
             maintenance: None,
+            app_update,
+            reopen_at: None,
             remove,
             remove_from_setup: false,
             phase: if error.is_some() {
@@ -2607,6 +2654,11 @@ pub fn run(l: Layout, pkg: Option<Package>, remove: bool, error: Option<String>)
         );
         ensure!(!wnd.is_null(), "Could not open the setup window.");
         ShowWindow(wnd, SW_SHOWNORMAL);
+        if app_update {
+            // Start the installer only after the application confirmed the handoff.
+            // The normal maintenance worker waits for the old executable to unlock.
+            SendMessageW(wnd, WM_COMMAND, (100 + UPDATE) as _, 0);
+        }
         UpdateWindow(wnd);
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {

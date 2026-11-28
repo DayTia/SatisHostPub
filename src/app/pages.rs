@@ -302,8 +302,12 @@ impl Hub {
 
     pub(super) fn steam(&mut self, ui: &mut Ui, v: &View, ready: bool) {
         ui.add_space(12.);
-        updates::tabs(ui, &mut self.steam_setup);
+        updates::tabs(ui, &mut self.steam_setup, &mut self.app_update_tab);
         ui.add_space(18.);
+        if self.app_update_tab {
+            self.application_updates(ui, v, ready);
+            return;
+        }
         if self.steam_setup {
             self.steam_executable(ui, v, ready);
             return;
@@ -829,6 +833,7 @@ impl Hub {
         }
         if open_steam {
             self.steam_setup = true;
+            self.app_update_tab = false;
             self.go(Page::Steam);
         }
     }

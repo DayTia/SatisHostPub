@@ -2,6 +2,7 @@
 
 mod api;
 mod app;
+mod app_update;
 mod files;
 mod install_status;
 mod installer;

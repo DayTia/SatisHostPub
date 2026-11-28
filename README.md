@@ -13,7 +13,7 @@
 - **Quick Start:** install or find the dedicated server, choose LAN or Internet, set the admin password and create or import a world.
 - **Server controls:** start, stop and restart the server. See player count, tick rate, CPU and RAM graphs, service status and live output in one place.
 - **Worlds and mods:** manage saves and starting areas, and review which compatible server mods are enabled.
-- **Updates and diagnostics:** manage SteamCMD, check game builds, keep local rollback snapshots and export logs.
+- **Updates and diagnostics:** check for SatisHost releases, manage SteamCMD, check game builds, keep local rollback snapshots and export logs.
 
 Worlds includes Satisfactory starting-area portraits ([artwork credits](assets/worlds/CREDITS.md)). Screenshots show sample data and may differ from the current release.
 
@@ -28,7 +28,7 @@ Worlds includes Satisfactory starting-area portraits ([artwork credits](assets/w
 | --- | --- |
 | ![SatisHost installer choices](media/installer.png) | ![First-run installer step in SatisHost Quick Start](media/quick-start.png) |
 
-[See the installation progress screen](media/installer-progress.png). To update an installer-managed copy, close the hub, run Setup for the existing folder, and choose **Update**. Setup also offers **Repair** and **Remove** for managed installations. Standard removal preserves the server, settings and worlds. Keep a backup of worlds before changing installations or opting into a full removal.
+[See the installation progress screen](media/installer-progress.png). If you are upgrading from an older release, stop the server, exit the hub (not just to the tray), run Setup and choose **Update**. Starting with 0.1.9, use **Updates > SatisHost update** for future stable releases. You can download in advance, but installation requires the server to be stopped. After you confirm, SatisHost exits, Setup displays progress, and the updated app reopens. The server, worlds, mods and SteamCMD stay in place. Setup also offers **Repair** and **Remove** for managed installations. Standard removal preserves the server, settings and worlds. Keep a backup of worlds before changing installations or opting into a full removal.
 
 ## Before you start
 
@@ -59,6 +59,6 @@ To package the app, also install Python 3:
 .\packaging\Build-Setup.ps1 -Hub '.\target\x86_64-pc-windows-msvc\release\satishost.exe' -Output '.\SatisHostSetup.exe' -Test
 ~~~
 
-For the exact public release source, use the source archive attached by GitHub to [v0.1.8.04](https://github.com/DayTia/SatisHostPub/releases/tag/v0.1.8.04).
+For the exact public release source, use the source archive attached by GitHub to [v0.1.9](https://github.com/DayTia/SatisHostPub/releases/tag/v0.1.9).
 
 Source is published for inspection and compilation. Third-party components retain their [respective licenses](docs/THIRD_PARTY.md). No separate SatisHost source license has been declared here.

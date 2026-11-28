@@ -255,6 +255,8 @@ impl Draft {
     }
 }
 
+mod app_update_ui;
+
 pub struct Hub {
     core: Handle,
     data_dir: PathBuf,
@@ -266,6 +268,10 @@ pub struct Hub {
     channel_filter: Option<String>,
     diagnostics: bool,
     steam_setup: bool,
+    app_update_tab: bool,
+    app_updater: crate::app_update::Updater,
+    app_update_confirm: bool,
+    app_update_error: Option<String>,
     close_approved: bool,
     #[cfg(windows)]
     tray: Option<tray::Tray>,
@@ -412,6 +418,7 @@ impl Hub {
             hub.tray_notice_seen = file_bool(&data, "tray-notice-seen.json").unwrap_or(false);
         }
         hub.data_dir = data;
+        hub.app_updater.enable();
         if prepare_steam {
             hub.page = Page::Steam;
             hub.steam_setup = true;
@@ -432,6 +439,10 @@ impl Hub {
             channel_filter: None,
             diagnostics: false,
             steam_setup: false,
+            app_update_tab: false,
+            app_updater: Default::default(),
+            app_update_confirm: false,
+            app_update_error: None,
             close_approved: false,
             #[cfg(windows)]
             tray: None,
@@ -698,6 +709,7 @@ impl Hub {
         let tray_hidden = false;
         ctx.request_repaint_after(Duration::from_millis(if tray_hidden { 1200 } else { 200 }));
         let v = self.core.view.lock().unwrap().clone();
+        self.app_updater.tick(!tray_hidden);
         if v.crash_sequence > self.power_crash_seen {
             self.power_crash_seen = v.crash_sequence;
             power::play(self.power_audio, power::Sound::Crash);
@@ -895,6 +907,7 @@ impl Hub {
         } else if !self.quick.open || self.close_prompt || self.close_blocked || tray_notice_open {
             self.dialogs(ctx, &v, ready, held);
         }
+        self.application_update_dialog(ctx, &v, ready);
     }
     fn page_content(&mut self, ui: &mut egui::Ui, v: &View, ready: bool) {
         if v.blocked {

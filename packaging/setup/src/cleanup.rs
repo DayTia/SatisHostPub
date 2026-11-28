@@ -509,7 +509,7 @@ impl Drop for Handle {
     }
 }
 
-fn guard_processes(owned: &[&Path]) -> Result<()> {
+pub(crate) fn guard_processes(owned: &[&Path]) -> Result<()> {
     if owned.is_empty() {
         return Ok(());
     }
@@ -548,7 +548,7 @@ fn guard_processes(owned: &[&Path]) -> Result<()> {
             let path = declared_path(&path);
             ensure!(
                 owned.iter().all(|root| !overlaps(root, &path)),
-                "Stop {name} before removing {}.",
+                "Stop {name} before continuing. Running from {}.",
                 path.display()
             );
         }

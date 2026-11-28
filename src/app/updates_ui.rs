@@ -41,7 +41,7 @@ const ACCENT_INK: Color32 = Color32::from_rgb(255, 173, 85);
 const SUB: Color32 = Color32::from_rgb(176, 175, 173);
 
 #[derive(Clone, Copy)]
-pub(super) enum Tone {
+pub(in crate::app) enum Tone {
     Neutral,
     Available,
     Checking,
@@ -124,7 +124,7 @@ pub(super) fn heading(ui: &mut Ui, title: &str, glyph: Option<UpdateGlyph>) {
     }
 }
 
-pub(super) fn status_head(ui: &mut Ui, title: &str, glyph: UpdateGlyph, label: &str, tone: Tone) {
+pub(in crate::app) fn status_head(ui: &mut Ui, title: &str, glyph: UpdateGlyph, label: &str, tone: Tone) {
     if ui.available_width() >= 350. {
         ui.horizontal(|ui| {
             heading(ui, title, Some(glyph));
@@ -159,7 +159,7 @@ pub(super) fn right<R>(ui: &mut Ui, height: f32, contents: impl FnOnce(&mut Ui) 
     .inner
 }
 
-pub(super) fn panel(ui: &mut Ui, min_height: f32, contents: impl FnOnce(&mut Ui, f32)) {
+pub(in crate::app) fn panel(ui: &mut Ui, min_height: f32, contents: impl FnOnce(&mut Ui, f32)) {
     let outer = visible_row_width(ui);
     let x = if outer >= 400. { 22 } else { 16 };
     Frame::new()
@@ -338,7 +338,7 @@ pub(super) fn path_detail(ui: &mut Ui, caption: &str, path: &std::path::Path) {
         });
 }
 
-pub(super) fn action(
+pub(in crate::app) fn action(
     ui: &mut Ui,
     title: &str,
     glyph: Option<UpdateGlyph>,
@@ -496,12 +496,14 @@ pub(super) fn link(ui: &mut Ui, title: &str, glyph: Option<UpdateGlyph>) -> Resp
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-pub(super) fn tabs(ui: &mut Ui, current: &mut bool) {
+pub(super) fn tabs(ui: &mut Ui, steam: &mut bool, app: &mut bool) {
+    let current = if *app { 2 } else { usize::from(*steam) };
     ui.horizontal_wrapped(|ui| {
         let mut responses = Vec::new();
         for (tab, glyph, title, width) in [
-            (false, UpdateGlyph::Download, "Game updates", 134.),
-            (true, UpdateGlyph::Wrench, "SteamCMD setup", 153.),
+            (0, UpdateGlyph::Download, "Game updates", 134.),
+            (1, UpdateGlyph::Wrench, "SteamCMD setup", 153.),
+            (2, UpdateGlyph::Channel, "SatisHost update", 151.),
         ] {
             let response = action(
                 ui,
@@ -510,10 +512,11 @@ pub(super) fn tabs(ui: &mut Ui, current: &mut bool) {
                 width,
                 true,
                 false,
-                Some(*current == tab),
+                Some(current == tab),
             );
             if response.clicked() {
-                *current = tab;
+                *steam = tab == 1;
+                *app = tab == 2;
             }
             responses.push(response);
         }
@@ -527,11 +530,16 @@ pub(super) fn tabs(ui: &mut Ui, current: &mut bool) {
                     },
                 )
             });
-            if ui.input_mut(|i| {
-                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)
-                    || i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)
+            if let Some(step) = ui.input_mut(|i| {
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) {
+                    Some(responses.len() - 1)
+                } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) {
+                    Some(1)
+                } else {
+                    None
+                }
             }) {
-                responses[1 - index].request_focus();
+                responses[(index + step) % responses.len()].request_focus();
             }
         }
     });

@@ -48,6 +48,16 @@ fn run() -> Result<()> {
         }
         return ui::run(layout, None, true, None);
     }
+    if args.first().is_some_and(|s| s == "--self-test-app-update") {
+        ensure!(args.len() == 3, "Expected the older Setup and a test report path.");
+        let result = deploy::app_update_self_test(&exe, Path::new(&args[1]));
+        fs::write(&args[2], match &result {
+            Ok(summary) => summary.to_owned(),
+            Err(error) => format!("FAILED: {error:#}"),
+        })?;
+        result?;
+        return Ok(());
+    }
     if args.first().is_some_and(|s| s == "--self-test") {
         ensure!(args.len() == 2, "Expected a path for the test report.");
         let result = deploy::self_test(&exe);
@@ -126,6 +136,24 @@ fn run() -> Result<()> {
             .spawn()?;
         return Ok(());
     }
+    if args.first().is_some_and(|s| s == "--app-update") {
+        ensure!(
+            args.len() == 3 && !cfg!(feature = "installed-uninstaller"),
+            "Invalid app update handoff."
+        );
+        ensure!(
+            args[2] == env!("SATISHOST_VERSION_DISPLAY"),
+            "This installer does not match the release selected in SatisHost."
+        );
+        let layout = shell::layout()?;
+        let registered = shell::registered()?.context("No registered SatisHost installation.")?;
+        ensure!(
+            fs::canonicalize(Path::new(&args[1]))? == fs::canonicalize(&registered)?
+                && fs::canonicalize(&layout.dir)? == fs::canonicalize(&registered)?,
+            "The updater will not change a different SatisHost installation."
+        );
+        return ui::run_app_update(layout, deploy::Package::open(&exe)?);
+    }
     let remove = args.first().is_some_and(|s| s == "--remove-ui");
     let layout = shell::layout()?;
     if remove {
@@ -170,7 +198,7 @@ fn launch_server_setup(dir: &Path) -> Result<std::process::Child> {
 fn main() {
     if let Err(e) = run() {
         let txt = format!("{e:#}");
-        if env::args_os().any(|x| x == "--self-test" || x == "--legacy-self-test") {
+        if env::args_os().any(|x| x == "--self-test" || x == "--legacy-self-test" || x == "--self-test-app-update") {
             std::process::exit(1);
         }
         let layout = shell::layout().unwrap_or_else(|_| deploy::Layout {

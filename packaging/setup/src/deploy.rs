@@ -340,7 +340,7 @@ pub fn previous_self_test(old_setup: &Path) -> Result<String> {
     Ok("PASS: previously shared package accepted, different build refused, matching application and shortcuts removed; personal file retained.".into())
 }
 
-fn preflight_idle(dir: &Path) -> Result<()> {
+pub(crate) fn preflight_idle(dir: &Path) -> Result<()> {
     // A running Windows image cannot be opened for writing. Do not move the
     // first binary only to discover the second one is still mapped/in use.
     for file in [APP, REMOVE] {
@@ -450,6 +450,9 @@ fn install_inner(
     progress: &mut impl FnMut(f32),
 ) -> Result<Vec<String>> {
     safe_dir(&l.dir)?;
+    if action == Some(MaintenanceAction::Update) {
+        crate::cleanup::guard_processes(&[&l.dir])?;
+    }
     if let Some(action) = action {
         verify_maintenance(pkg, &l.dir, action)?;
     } else {
@@ -514,6 +517,9 @@ fn install_inner(
     serde_json::to_writer(mark.as_file_mut(), &rec)?;
     // Recheck immediately before placing anything in case the application or
     // another installer was opened while we verified the package.
+    if action == Some(MaintenanceAction::Update) {
+        crate::cleanup::guard_processes(&[&l.dir])?;
+    }
     let repair_backup = if let Some(action) = action {
         verify_maintenance(pkg, &l.dir, action)?;
         if action == MaintenanceAction::Repair {
@@ -880,6 +886,51 @@ pub fn self_test(exe: &Path) -> Result<String> {
             "legacy V1 maintenance copy preserved"
         }
     ))
+}
+
+pub fn app_update_self_test(current_setup: &Path, old_setup: &Path) -> Result<String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let tmp = tempfile::tempdir()?;
+    let layout = Layout {
+        dir: tmp.path().join("Programs/SatisHost"),
+        menu: tmp.path().join("Start"),
+        desk: tmp.path().join("Desktop"),
+        register: false,
+    };
+    let old = Package::open(old_setup)?;
+    let current = Package::open(current_setup)?;
+    install(&old, &layout, false, false, &mut |_| {})?;
+    let exe = layout.dir.join(APP);
+    let before = file_version(&exe).context("Old Setup does not provide a versioned app")?;
+    ensure!(before < package_version(), "Expected an older package");
+    for folder in ["state", "server"] {
+        fs::create_dir_all(layout.dir.join(folder))?;
+        fs::write(layout.dir.join(folder).join("keep.fixture"), folder)?;
+    }
+    // Simulate the old Windows image still being mapped with a read-only share.
+    let busy = fs::OpenOptions::new().read(true).share_mode(1).open(&exe)?;
+    ensure!(maintain(&current, &layout, MaintenanceAction::Update, &mut |_| {}).is_err(),
+        "An open app executable was not protected");
+    ensure!(digest_bytes(&exe)? == old.sha, "The failed handoff changed the old app");
+    let release_lock = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        drop(busy);
+    });
+    crate::ui::wait_for_hub_exit(&layout.dir)?;
+    release_lock.join().map_err(|_| anyhow::anyhow!("Fixture lock thread failed"))?;
+    let mut progress = Vec::new();
+    maintain(&current, &layout, MaintenanceAction::Update, &mut |p| progress.push(p))?;
+    check_managed(&layout.dir)?;
+    ensure!(file_version(&exe) == Some(package_version()) && digest_bytes(&exe)? == current.sha,
+        "The new app version and receipt did not match");
+    ensure!(progress.len() > 2 && progress.windows(2).all(|p| p[0] <= p[1])
+        && progress.last() == Some(&1.0), "Update progress was incomplete");
+    for folder in ["state", "server"] {
+        ensure!(fs::read_to_string(layout.dir.join(folder).join("keep.fixture"))? == folder,
+            "The app update replaced user data");
+    }
+    Ok(format!("PASS: {} to {}; refused the locked app, waited for its file to unlock, installed verified payload, reported progress and preserved state and server files. No real registry, live server or shortcuts changed.",
+        version_label(before), env!("SATISHOST_VERSION_DISPLAY")))
 }
 
 #[cfg(test)]
