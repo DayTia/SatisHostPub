@@ -4,9 +4,9 @@
 
 [![Download SatisHost for Windows](https://img.shields.io/badge/Download-Windows%20x64-F28C42?style=for-the-badge&logo=github)](https://github.com/DayTia/SatisHostPub/releases/latest) · [Installation](#installation) · [Troubleshooting](docs/TROUBLESHOOTING.md)
 
-![SatisHost dashboard with the power lever, server health, tick rate and recent log output](media/dashboard.png)
+![SatisHost 0.1.9 dashboard showing an online world, connected players, CPU and RAM charts, and server logs](media/dashboard-v0.1.9.png)
 
-*Dashboard shown with sample data. SatisHost is an unofficial companion to Satisfactory, not the game itself.*
+*SatisHost 0.1.9 dashboard in the World Online state, shown with sample data. SatisHost is an unofficial companion to Satisfactory, not the game itself.*
 
 ## What it does
 
