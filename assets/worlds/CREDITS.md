@@ -1,3 +1,5 @@
-# Public starting-area illustrations
+# Starting area portraits
 
-Original SatisHost terrain diagrams. No game images are bundled in this distribution.
+These are genuine Satisfactory starting-location illustrations, not generated terrain or captures of any player's save. Satisfactory and the original in-game imagery are the property of Coffee Stain Studios. SatisHost is an unofficial fan tool. The four small images are bundled for offline identification in the SatisHost build.
+
+The images were retrieved from Fragnet's [starting areas reference](https://kb.fragnet.net/Games/Satisfactory/How_to_change_my_starting_area/): [Grass Fields](https://kb.fragnet.net/Games/Satisfactory/images/grassy-fields.png), [Rocky Desert](https://kb.fragnet.net/Games/Satisfactory/images/rocky-desert.png), [Northern Forest](https://kb.fragnet.net/Games/Satisfactory/images/northern-forest.png), and [Dune Desert](https://kb.fragnet.net/Games/Satisfactory/images/dune-desert.png). Four locations on the same world: [official Satisfactory Wiki, New game](https://satisfactory.wiki.gg/wiki/New_game). The artwork is credited to its rights holder and is not covered by the SatisHost source or dependency licenses.

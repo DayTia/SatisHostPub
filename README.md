@@ -15,12 +15,12 @@
 - **Worlds and mods:** manage saves and starting areas, and review which compatible server mods are enabled.
 - **Updates and diagnostics:** manage SteamCMD, check game builds, keep local rollback snapshots and export logs.
 
-The public build uses original SatisHost starting-area illustrations. Screenshots show sample data and may differ from the current release.
+Worlds includes Satisfactory starting-area portraits ([artwork credits](assets/worlds/CREDITS.md)). Screenshots show sample data and may differ from the current release.
 
 ## Installation
 
 1. Open [Releases](https://github.com/DayTia/SatisHostPub/releases/latest) and download the Windows x64 Setup executable from **Assets**. GitHub's source ZIP is not the installer.
-2. Run Setup and pick a folder on the drive where you want the server files. For a fresh install, allow **at least 33 GiB free** and an Internet connection. The installer is about **9.2 MiB**; SteamCMD and the dedicated server are downloaded separately. One verified installation used about **14.7 GiB** before saves, mods and backups.
+2. Run Setup and pick a folder on the drive where you want the server files. For a fresh install, allow **at least 33 GiB free** and an Internet connection. SteamCMD and the dedicated server are downloaded separately. One verified installation used about **14.7 GiB** before saves, mods and backups.
 3. Optionally prepare SteamCMD and install the dedicated server during Setup. If you skip those options, open **Quick Start** in SatisHost and install the server there.
 4. In **Quick Start**, select **LAN** or **Internet**. The choice saves automatically. When it is saved, click the power lever or pull it down. Set the admin password in **Secure**, then create or import a save in **World**. The admin password is separate from the player join password.
 
@@ -59,6 +59,6 @@ To package the app, also install Python 3:
 .\packaging\Build-Setup.ps1 -Hub '.\target\x86_64-pc-windows-msvc\release\satishost.exe' -Output '.\SatisHostSetup.exe' -Test
 ~~~
 
-For the exact public release source, use the source archive attached by GitHub to [v0.1.8.03](https://github.com/DayTia/SatisHostPub/releases/tag/v0.1.8.03).
+For the exact public release source, use the source archive attached by GitHub to [v0.1.8.04](https://github.com/DayTia/SatisHostPub/releases/tag/v0.1.8.04).
 
 Source is published for inspection and compilation. Third-party components retain their [respective licenses](docs/THIRD_PARTY.md). No separate SatisHost source license has been declared here.
