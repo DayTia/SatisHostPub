@@ -5,7 +5,7 @@
 SatisHost Setup is not Authenticode-signed and may trigger Windows SmartScreen. Download Setup from the official [SatisHost release page](https://github.com/DayTia/SatisHostPub/releases/latest) and compare its hash with the release's **SHA256SUMS.txt**:
 
 ~~~powershell
-Get-FileHash .\SatisHost-Setup-v0.1.4-win-x64.exe -Algorithm SHA256
+Get-FileHash .\SatisHost-Setup-v0.1.9-win-x64.exe -Algorithm SHA256
 ~~~
 
 If the hash differs, discard the download. Do not disable Windows protections or bypass an organisation's policy.
@@ -26,11 +26,11 @@ For an independent server profile, stop the server and choose a free game/API po
 
 ## Players cannot join from another network
 
-Separate local startup from remote connectivity: first check that the server is online and that a client on your LAN can join. Verify the ports shown in SatisHost, firewall/router settings and whether your Internet provider uses carrier-grade NAT. A router mapping or displayed IP address is not proof that an outside client can join.
+Separate local startup from remote connectivity: first check that the server is online and that a client on your LAN can join. Verify the ports shown in SatisHost, firewall/router settings and whether your Internet provider uses carrier-grade NAT. Internet mode does not open ports automatically. For a compatible router, open **Settings > Player access > Router forwarding**, use **Check router**, and confirm **Open temporary ports** if offered. A router mapping or displayed IP address is not proof that an outside client can join.
 
 ## Update, repair or uninstall
 
-Close SatisHost before replacing it. For an installer-managed copy rerun Setup in the same folder. If Setup refuses a nonempty unmanaged folder, choose a new folder rather than deleting the contents; that folder may contain the game, saves or a portable copy. Back up important worlds first.
+For updates after 0.1.9, use **Updates > SatisHost update > Check for updates** in an installer-managed copy. Downloads can finish while the dedicated server is running, but you must stop it before installing. To upgrade from 0.1.8.x or repair a managed copy, stop the server, fully exit SatisHost from the tray, then rerun Setup in the same folder. If Setup refuses a nonempty unmanaged folder, choose a new folder rather than deleting the contents; that folder may contain the game, saves or a portable copy. Back up important worlds first.
 
 For removal, open **Installed apps** in Windows or run **Uninstall SatisHost** in the application folder. Review the options carefully. Full cleanup is an explicit choice and can remove the managed server and SteamCMD files in that installation, unlike ordinary removal. It does not erase games or shared-profile saves elsewhere.
 

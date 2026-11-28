@@ -1,6 +1,6 @@
 # SatisHost
 
-**Set up and manage a Satisfactory Dedicated Server on Windows.** Install the server, start it with a single power lever, and manage worlds, ports, updates and logs without juggling console windows.
+**Set up and manage a Satisfactory Dedicated Server on Windows.** Start it with the power lever, manage worlds and mods, and monitor players, tick rate, CPU, RAM and live logs without opening separate consoles.
 
 [![Download SatisHost for Windows](https://img.shields.io/badge/Download-Windows%20x64-F28C42?style=for-the-badge&logo=github)](https://github.com/DayTia/SatisHostPub/releases/latest) · [Installation](#installation) · [Troubleshooting](docs/TROUBLESHOOTING.md)
 
@@ -13,7 +13,7 @@
 - **Quick Start:** install or find the dedicated server, choose LAN or Internet, set the admin password and create or import a world.
 - **Server controls:** start, stop and restart the server. See player count, tick rate, CPU and RAM graphs, service status and live output in one place.
 - **Worlds and mods:** manage saves and starting areas, and review which compatible server mods are enabled.
-- **Updates and diagnostics:** check for SatisHost releases, manage SteamCMD, check game builds, keep local rollback snapshots and export logs.
+- **Updates and diagnostics:** check for and install SatisHost releases from the app, separately from dedicated server and SteamCMD updates. Keep local server rollback snapshots and export logs.
 
 Worlds includes Satisfactory starting-area portraits ([artwork credits](assets/worlds/CREDITS.md)). Screenshots show sample data and may differ from the current release.
 
@@ -28,12 +28,12 @@ Worlds includes Satisfactory starting-area portraits ([artwork credits](assets/w
 | --- | --- |
 | ![SatisHost installer choices](media/installer.png) | ![First-run installer step in SatisHost Quick Start](media/quick-start.png) |
 
-[See the installation progress screen](media/installer-progress.png). If you are upgrading from an older release, stop the server, exit the hub (not just to the tray), run Setup and choose **Update**. Starting with 0.1.9, use **Updates > SatisHost update** for future stable releases. You can download in advance, but installation requires the server to be stopped. After you confirm, SatisHost exits, Setup displays progress, and the updated app reopens. The server, worlds, mods and SteamCMD stay in place. Setup also offers **Repair** and **Remove** for managed installations. Standard removal preserves the server, settings and worlds. Keep a backup of worlds before changing installations or opting into a full removal.
+[See the installation progress screen](media/installer-progress.png). If you are upgrading from an older release, stop the server, exit the hub (not just to the tray), run Setup and choose **Update**. Starting with 0.1.9, use **Updates > SatisHost update > Check for updates** for future stable releases. You can download in advance, but installation requires the server to be stopped. After you confirm, SatisHost exits, Setup displays progress, and the updated app reopens. The server, worlds, mods and SteamCMD stay in place. Setup also offers **Repair** and **Remove** for managed installations. Standard removal preserves the server, settings and worlds. Keep a backup of worlds before changing installations or opting into a full removal.
 
 ## Before you start
 
 - **Windows SmartScreen:** this build is unsigned. Verify the download against the SHA-256 file on the release page before running it.
-- **Internet hosting:** Internet mode does not open router ports by itself. Test from another network before sharing your address. The usual game/API port is **7777 TCP and UDP**; check the reliable messaging port shown in the app separately.
+- **Internet hosting:** Internet mode does not open router ports by itself. For compatible routers, use **Settings > Player access > Router forwarding** to check the router and explicitly request temporary UPnP rules. Test from another network before sharing your address. The usual game/API port is **7777 TCP and UDP**; check the reliable messaging port shown in the app separately.
 - **Mods:** use matching game, mod loader and mod versions on server and clients. Back up a modded world before changing its mod list.
 
 [More troubleshooting and removal instructions](docs/TROUBLESHOOTING.md) · [Report a bug](https://github.com/DayTia/SatisHostPub/issues/new/choose) · [Third-party notices](docs/THIRD_PARTY.md)
