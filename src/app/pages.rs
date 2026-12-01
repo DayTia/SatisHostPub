@@ -69,9 +69,11 @@ const SETTINGS_GROUPS: [(&str, &[(SettingsTab, &str)]); 3] = [
 impl Hub {
     fn steam_executable(&mut self, ui: &mut Ui, v: &View, ready: bool) {
         let usable = v.steam.as_ref().is_some_and(|exe| exe.file.is_ok());
-        updates::steamcmd_cards(
+        updates::paired_cards(
             ui,
             self,
+            305.,
+            0.5,
             |hub, ui, wide, top| {
                 let (label, tone) = match (usable, &v.steam_check) {
                     (true, Check::Verified) => ("Verified", UpdateTone::Current),
@@ -155,6 +157,12 @@ impl Hub {
                 updates::rule(ui);
                 ui.add_space(18.);
                 hub.steam_setup(ui, v, ready, usable);
+                if hub.simulated_power && !v.steam_setup.running() {
+                    ui.add_space(10.);
+                    if updates::action(ui, "Preview SteamCMD progress", Some(UpdateGlyph::Download), 194., ready, true, None).clicked() {
+                        hub.send(Action::InstallSteamCmd("preview-steamcmd".into()));
+                    }
+                }
             },
         );
         ui.add_space(12.);
@@ -227,19 +235,14 @@ impl Hub {
                 return;
             }
             Status::Running {
-                phase, cancelling, ..
+                cancelling, ..
             } => {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spinner();
-                    ui.label(if *cancelling {
-                        "Cancelling SteamCMD setup…"
-                    } else {
-                        phase.label()
-                    });
-                    if button(ui, !*cancelling, "Cancel setup") {
-                        self.send(Action::CancelSteamCmd);
-                    }
-                });
+                let report = crate::install_status::current(v, &[]);
+                updates::progress(ui, &report.label, report.percent, self.reduced_motion);
+                ui.add_space(10.);
+                if button(ui, !*cancelling, "Cancel setup") {
+                    self.send(Action::CancelSteamCmd);
+                }
                 return;
             }
             Status::Interrupted(_) => {
@@ -324,7 +327,9 @@ impl Hub {
         let checked = matches!(v.steam_check, Check::Verified);
         let same = checked && current.is_some() && current == latest;
         let available = checked && current.zip(latest).is_some_and(|(a, b)| a != b);
-        let (label, tone) = if v.interrupted {
+        let (label, tone) = if v.server_updating {
+            ("Updating server", UpdateTone::Checking)
+        } else if v.interrupted {
             ("Recover installation", UpdateTone::Failed)
         } else if matches!(v.steam_check, Check::Running) {
             ("Checking Steam", UpdateTone::Checking)
@@ -338,183 +343,188 @@ impl Hub {
             ("Not checked", UpdateTone::Neutral)
         };
 
-        updates::row(
+        updates::paired_cards(
             ui,
             self,
-            |hub, ui, wide| {
-                updates::panel(ui, if wide { 249. } else { 214. }, |ui, top| {
-                    updates::status_head(ui, "Dedicated server", UpdateGlyph::Server, label, tone);
-                    updates::space_to(ui, top, if wide { 57. } else { 81. });
-                    ui.columns(2, |cells| {
-                        cells[0].label(RichText::new("Installed build").color(MUTED).size(13.));
-                        cells[0].label(display(current.unwrap_or("—"), 24.));
-                        if wide {
-                            let left = cells[1].cursor().left() - 14.;
-                            let y = cells[1].cursor().top();
-                            cells[1].painter().vline(left, egui::Rangef::new(y, y + 54.), Stroke::new(1.0_f32, LINE));
-                        }
-                        let shown = if checked { latest.unwrap_or("—") } else { "—" };
-                        cells[1].label(RichText::new("Available build").color(MUTED).size(13.));
-                        cells[1].label(display(shown, 24.));
-                    });
-                    updates::space_to(ui, top, if wide { 139. } else { 146. });
-                    if v.interrupted {
-                        muted(ui, "A previous version swap was interrupted. Restore a usable installation before updating.");
-                        ui.add_space(11.);
-                        if updates::action(ui, "Recover swap", Some(UpdateGlyph::Wrench), 139., stopped, true, None).clicked() {
-                            hub.ask("Recover version swap?", "Restore the outgoing installation if activation was interrupted, or clear the journal if the swap completed.", "Recover swap", Action::Recover);
-                        }
-                        return;
+            249.,
+            0.345,
+            |hub, ui, wide, top| {
+                updates::status_head(ui, "Dedicated server", UpdateGlyph::Server, label, tone);
+                updates::space_to(ui, top, if wide { 57. } else { 81. });
+                ui.columns(2, |cells| {
+                    cells[0].label(RichText::new("Installed build").color(MUTED).size(13.));
+                    cells[0].label(display(current.unwrap_or("—"), 24.));
+                    if wide {
+                        let left = cells[1].cursor().left() - 14.;
+                        let y = cells[1].cursor().top();
+                        cells[1].painter().vline(left, egui::Rangef::new(y, y + 54.), Stroke::new(1.0_f32, LINE));
                     }
-                    let status = match &v.steam_check {
-                        Check::Running => "Waiting for SteamCMD to return build information.",
-                        Check::Failed(_) => "Steam did not return build information. See the maintenance log.",
-                        Check::Verified if same => "Steam reports the same build on the selected channel.",
-                        Check::Verified if available && stopped => "Server stopped · saves and config are backed up before the update.",
-                        Check::Verified if available => "Stop the server to update, or approve maintenance after an idle shutdown.",
-                        Check::Verified if latest.is_none() => "Steam did not list a build for the selected channel.",
-                        Check::Verified => "The available build was read from Steam on the last check.",
-                        Check::Unchecked if !found_tool => "Set up SteamCMD once to check and install updates.",
-                        Check::Unchecked => "Check Steam to see the latest build on this channel.",
-                    };
-                    muted(ui, status);
-                    if v.inventory.has_entries {
-                        ui.add(egui::Label::new(RichText::new("Verify mod compatibility with the target build before updating.").color(ORANGE)).wrap());
-                    }
-                    updates::space_to(ui, top, if wide { 180. } else { 185. });
-                    let actions = |ui: &mut Ui| {
-                        let check_label = match &v.steam_check {
-                            Check::Running => "Checking…",
-                            Check::Failed(_) => "Retry Steam check",
-                            _ if found_tool => "Check Steam",
-                            _ => "Rescan and check",
-                        };
-                        let can_check = ready && !matches!(v.steam_check, Check::Running);
-                        if updates::action(ui, check_label, None, 130., can_check, false, None).clicked() {
-                            hub.send(Action::CheckSteam);
-                        }
-                        if matches!(v.steam_check, Check::Failed(_)) {
-                            if !wide && ui.available_size_before_wrap().x < 162. { ui.end_row(); }
-                            if updates::action(ui, "Open SteamCMD setup", None, 162., true, false, None).clicked() {
-                                hub.steam_setup = true;
-                            }
-                        }
-                        let update = |hub: &mut Hub, ui: &mut Ui| {
-                            let update_now = stopped && steam_usable(v) && !same
-                                && !matches!(v.steam_check, Check::Running);
-                            let word = if v.install.present { "Update stopped server" } else { "Install server" };
-                            if updates::action(ui, word, Some(UpdateGlyph::Download), 171., update_now, available, None).clicked() {
-                                hub.ask("Run Steam maintenance?", format!("Check channel {selected}, preflight disk space and stage the target build for {}. Existing save and config data will be backed up.", v.config.server.display()), word, Action::Update { idle: false });
-                            }
-                        };
-                        if wide { updates::right(ui, 34., |ui| update(hub, ui)); }
-                        else {
-                            if ui.available_size_before_wrap().x < 205. { ui.end_row(); }
-                            update(hub, ui);
-                        }
-                    };
-                    if wide { ui.horizontal(actions); } else { ui.horizontal_wrapped(actions); }
+                    let shown = if checked { latest.unwrap_or("—") } else { "—" };
+                    cells[1].label(RichText::new("Available build").color(MUTED).size(13.));
+                    cells[1].label(display(shown, 24.));
                 });
+                updates::space_to(ui, top, if wide { 139. } else { 146. });
+                if v.interrupted {
+                    muted(ui, "A previous version swap was interrupted. Restore a usable installation before updating.");
+                    ui.add_space(11.);
+                    if updates::action(ui, "Recover swap", Some(UpdateGlyph::Wrench), 139., stopped, true, None).clicked() {
+                        hub.ask("Recover version swap?", "Restore the outgoing installation if activation was interrupted, or clear the journal if the swap completed.", "Recover swap", Action::Recover);
+                    }
+                    return;
+                }
+                if v.server_updating {
+                    let report = crate::install_status::current(v, &hub.core.log.recent(70));
+                    updates::progress(ui, &report.label, report.percent, hub.reduced_motion);
+                    return;
+                }
+                let status = match &v.steam_check {
+                    Check::Running => "Waiting for SteamCMD to return build information.",
+                    Check::Failed(_) => "Steam did not return build information. See the maintenance log.",
+                    Check::Verified if same => "Steam reports the same build on the selected channel.",
+                    Check::Verified if available && stopped => "Server stopped · saves and config are backed up before the update.",
+                    Check::Verified if available => "Stop the server to update, or approve maintenance after an idle shutdown.",
+                    Check::Verified if latest.is_none() => "Steam did not list a build for the selected channel.",
+                    Check::Verified => "The available build was read from Steam on the last check.",
+                    Check::Unchecked if !found_tool => "Set up SteamCMD once to check and install updates.",
+                    Check::Unchecked => "Check Steam to see the latest build on this channel.",
+                };
+                muted(ui, status);
+                if v.inventory.has_entries {
+                    ui.add(egui::Label::new(RichText::new("Verify mod compatibility with the target build before updating.").color(ORANGE)).wrap());
+                }
+                updates::space_to(ui, top, if wide { 180. } else { 185. });
+                let actions = |ui: &mut Ui| {
+                    let check_label = match &v.steam_check {
+                        Check::Running => "Checking…",
+                        Check::Failed(_) => "Retry Steam check",
+                        _ if found_tool => "Check Steam",
+                        _ => "Rescan and check",
+                    };
+                    let can_check = ready && !matches!(v.steam_check, Check::Running);
+                    if updates::action(ui, check_label, None, 130., can_check, false, None).clicked() {
+                        hub.send(Action::CheckSteam);
+                    }
+                    if matches!(v.steam_check, Check::Failed(_)) {
+                        if !wide && ui.available_size_before_wrap().x < 162. { ui.end_row(); }
+                        if updates::action(ui, "Open SteamCMD setup", None, 162., true, false, None).clicked() {
+                            hub.steam_setup = true;
+                        }
+                    }
+                    let update = |hub: &mut Hub, ui: &mut Ui| {
+                        let update_now = stopped && steam_usable(v) && !same
+                            && !matches!(v.steam_check, Check::Running);
+                        let word = if v.install.present { "Update stopped server" } else { "Install server" };
+                        if updates::action(ui, word, Some(UpdateGlyph::Download), 171., update_now, available, None).clicked() {
+                            hub.ask("Run Steam maintenance?", format!("Check channel {selected}, preflight disk space and stage the target build for {}. Existing save and config data will be backed up.", v.config.server.display()), word, Action::Update { idle: false });
+                        }
+                    };
+                    if wide { updates::right(ui, 34., |ui| update(hub, ui)); }
+                    else {
+                        if ui.available_size_before_wrap().x < 205. { ui.end_row(); }
+                        update(hub, ui);
+                    }
+                };
+                if wide { ui.horizontal(actions); } else { ui.horizontal_wrapped(actions); }
+                if hub.simulated_power {
+                    ui.add_space(8.);
+                    if updates::action(ui, "Preview server update", Some(UpdateGlyph::Download), 174., ready, true, None).clicked() {
+                        hub.send(Action::Update { idle: false });
+                    }
+                }
             },
-            |hub, ui, wide| {
-                updates::panel(ui, if wide { 249. } else { 0. }, |ui, top| {
-                    updates::heading(ui, "Release channel", Some(UpdateGlyph::Channel));
-                    updates::space_to(ui, top, if wide { 56. } else { 41. });
-                    ui.add(egui::Label::new(display(if selected == "public" { "Public" } else { selected }, 24.)).wrap());
-                    ui.add_space(4.);
-                    muted(ui, if selected == "public" { "Stable releases from Steam." } else { "This channel is supplied by Steam." });
-                    if v.branches.len() > 1 && v.branches.len() <= 4 {
-                        let mut branch = selected.to_owned();
-                        ui.add_enabled_ui(ready, |ui| {
-                            let mut names = vec![("public".to_owned(), "Public")];
-                            names.extend(v.branches.iter()
-                                .filter(|(name, b)| name.as_str() != "public" && !b.password_required)
-                                .map(|(name, _)| (name.clone(), name.as_str())));
-                            choices(ui, "release-channels", &mut branch, &names);
-                        });
-                        for (name, build) in &v.branches {
-                            if build.password_required {
-                                muted(ui, format!("{name} · build {} · requires a password", build.build));
-                            } else if name != selected {
-                                muted(ui, format!("{name} · build {}", build.build));
-                            }
+            |hub, ui, wide, top| {
+                updates::heading(ui, "Release channel", Some(UpdateGlyph::Channel));
+                updates::space_to(ui, top, if wide { 56. } else { 41. });
+                ui.add(egui::Label::new(display(if selected == "public" { "Public" } else { selected }, 24.)).wrap());
+                ui.add_space(4.);
+                muted(ui, if selected == "public" { "Stable releases from Steam." } else { "This channel is supplied by Steam." });
+                if v.branches.len() > 1 && v.branches.len() <= 4 {
+                    let mut branch = selected.to_owned();
+                    ui.add_enabled_ui(ready, |ui| {
+                        let mut names = vec![("public".to_owned(), "Public")];
+                        names.extend(v.branches.iter()
+                            .filter(|(name, b)| name.as_str() != "public" && !b.password_required)
+                            .map(|(name, _)| (name.clone(), name.as_str())));
+                        choices(ui, "release-channels", &mut branch, &names);
+                    });
+                    for (name, build) in &v.branches {
+                        if build.password_required {
+                            muted(ui, format!("{name} · build {} · requires a password", build.build));
+                        } else if name != selected {
+                            muted(ui, format!("{name} · build {}", build.build));
                         }
-                        if branch != selected { hub.select_branch(v, branch); }
                     }
-                    updates::space_to(ui, top, if wide { 142. } else { 103. });
-                    updates::rule(ui);
-                    updates::space_to(ui, top, if wide { 180. } else { 119. });
-                    if updates::action(ui, "Choose release channel", None, 169., ready && !v.branches.is_empty(), false, None).clicked() {
-                        hub.channel_filter = Some(String::new());
-                    }
-                });
+                    if branch != selected { hub.select_branch(v, branch); }
+                }
+                updates::space_to(ui, top, if wide { 142. } else { 103. });
+                updates::rule(ui);
+                updates::space_to(ui, top, if wide { 180. } else { 119. });
+                if updates::action(ui, "Choose release channel", None, 169., ready && !v.branches.is_empty(), false, None).clicked() {
+                    hub.channel_filter = Some(String::new());
+                }
             },
         );
         ui.add_space(12.);
-        updates::row(ui, self,
-            |hub, ui, wide| {
-                updates::panel(ui, if wide { 225. } else { 0. }, |ui, top| {
-                    updates::heading(ui, "Version snapshots", Some(UpdateGlyph::Snapshots));
-                    ui.add_space(10.);
-                    muted(ui, "Restore a previous build without replacing your current saves.");
-                    updates::space_to(ui, top, 71.);
-                    updates::rule(ui);
-                    ui.add_space(13.);
-                    if v.snapshots.is_empty() {
-                        muted(ui, "No local version snapshots found.");
-                    }
-                    for snapshot in &v.snapshots {
-                        ui.push_id(&snapshot.id, |ui| {
-                            let restore = |hub: &mut Hub, ui: &mut Ui| {
-                                if updates::action(ui, "Restore", None, 118., stopped && !v.interrupted, false, None).clicked() {
-                                    hub.ask("Restore this local version?", format!("Activate build {} and archive the currently installed version. Automatic updates will be turned off. Newer saves may require their original game version.", snapshot.install.build.as_deref().unwrap_or("unknown")), "Restore snapshot", Action::Rollback(snapshot.id.clone()));
-                                }
-                            };
-                            let summary = |ui: &mut Ui| {
-                                ui.label(display(format!("Build {}", snapshot.install.build.as_deref().unwrap_or("unknown")), 15.));
-                                muted(ui, format!("{} · previous installation",
-                                    snapshot.install.branch.as_deref().map_or("Unknown branch", |b| if b == "public" { "Public" } else { b })));
-                            };
-                            if ui.available_width() >= 320. {
-                                ui.horizontal(|ui| {
-                                    ui.vertical(summary);
-                                    updates::right(ui, 34., |ui| restore(hub, ui));
-                                });
-                            } else {
-                                summary(ui);
-                                restore(hub, ui);
+        updates::paired_cards(ui, self, 225., 0.345,
+            |hub, ui, _, top| {
+                updates::heading(ui, "Version snapshots", Some(UpdateGlyph::Snapshots));
+                ui.add_space(10.);
+                muted(ui, "Restore a previous build without replacing your current saves.");
+                updates::space_to(ui, top, 71.);
+                updates::rule(ui);
+                ui.add_space(13.);
+                if v.snapshots.is_empty() {
+                    muted(ui, "No local version snapshots found.");
+                }
+                for snapshot in &v.snapshots {
+                    ui.push_id(&snapshot.id, |ui| {
+                        let restore = |hub: &mut Hub, ui: &mut Ui| {
+                            if updates::action(ui, "Restore", None, 118., stopped && !v.interrupted, false, None).clicked() {
+                                hub.ask("Restore this local version?", format!("Activate build {} and archive the currently installed version. Automatic updates will be turned off. Newer saves may require their original game version.", snapshot.install.build.as_deref().unwrap_or("unknown")), "Restore snapshot", Action::Rollback(snapshot.id.clone()));
                             }
-                            ui.add_space(8.);
-                        });
-                    }
-                });
+                        };
+                        let summary = |ui: &mut Ui| {
+                            ui.label(display(format!("Build {}", snapshot.install.build.as_deref().unwrap_or("unknown")), 15.));
+                            muted(ui, format!("{} · previous installation",
+                                snapshot.install.branch.as_deref().map_or("Unknown branch", |b| if b == "public" { "Public" } else { b })));
+                        };
+                        if ui.available_width() >= 320. {
+                            ui.horizontal(|ui| {
+                                ui.vertical(summary);
+                                updates::right(ui, 34., |ui| restore(hub, ui));
+                            });
+                        } else {
+                            summary(ui);
+                            restore(hub, ui);
+                        }
+                        ui.add_space(8.);
+                    });
+                }
             },
-            |hub, ui, wide| {
-                updates::panel(ui, if wide { 225. } else { 0. }, |ui, top| {
-                    updates::heading(ui, "Maintenance", Some(UpdateGlyph::Wrench));
-                    ui.add_space(10.);
-                    muted(ui, "Save a backup or inspect the Steam log.");
-                    updates::space_to(ui, top, 89.);
-                    if !v.interrupted && updates::action(ui, "Back up saves & config", Some(UpdateGlyph::Backup), 178., stopped && v.install.present, false, None).clicked() {
-                        hub.ask("Back up saved data?", "Copy the configured local save and configuration folders into maintenance storage.", "Create backup", Action::Backup);
+            |hub, ui, _, top| {
+                updates::heading(ui, "Maintenance", Some(UpdateGlyph::Wrench));
+                ui.add_space(10.);
+                muted(ui, "Save a backup or inspect the Steam log.");
+                updates::space_to(ui, top, 89.);
+                if !v.interrupted && updates::action(ui, "Back up saves & config", Some(UpdateGlyph::Backup), 178., stopped && v.install.present, false, None).clicked() {
+                    hub.ask("Back up saved data?", "Copy the configured local save and configuration folders into maintenance storage.", "Create backup", Action::Backup);
+                }
+                ui.add_space(13.);
+                if updates::link(ui, "View maintenance log", Some(UpdateGlyph::Log)).clicked() {
+                    hub.console_source = 2;
+                    hub.console_filter.clear();
+                    hub.diagnostics = false;
+                    hub.go(Page::Console);
+                }
+                if !v.interrupted && (!dashboard::stopped(v) || v.idle_ready) {
+                    ui.add_space(7.);
+                    if button(ui, ready && v.idle_ready && steam_usable(v), "Update after idle shutdown") {
+                        hub.ask("Approve idle shutdown?", "If Steam has a different build and the hub-owned server is still empty, save the world, shut down gracefully and stage the update. The server will stay stopped.", "Approve update", Action::Update { idle: true });
                     }
-                    ui.add_space(13.);
-                    if updates::link(ui, "View maintenance log", Some(UpdateGlyph::Log)).clicked() {
-                        hub.console_source = 2;
-                        hub.console_filter.clear();
-                        hub.diagnostics = false;
-                        hub.go(Page::Console);
+                    if !v.idle_ready {
+                        muted(ui, "Available after 30 seconds with no players on a server started here.");
                     }
-                    if !v.interrupted && (!stopped || v.idle_ready) {
-                        ui.add_space(7.);
-                        if button(ui, ready && v.idle_ready && steam_usable(v), "Update after idle shutdown") {
-                            hub.ask("Approve idle shutdown?", "If Steam has a different build and the hub-owned server is still empty, save the world, shut down gracefully and stage the update. The server will stay stopped.", "Approve update", Action::Update { idle: true });
-                        }
-                        if !v.idle_ready {
-                            muted(ui, "Available after 30 seconds with no players on a server started here.");
-                        }
-                    }
-                });
+                }
             },
         );
     }

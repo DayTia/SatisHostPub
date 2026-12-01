@@ -669,25 +669,18 @@ impl Hub {
         let (title, detail, color) = status(v);
         let tripped = v.crash_sequence > self.power.acknowledged_crash && stopped(v);
         let online = ready && matches!(v.link, Link::Connected);
-        let position = if v.stopping {
-            power::Position::Stopping
-        } else if matches!(v.link, Link::Starting | Link::Loading) {
-            power::Position::Starting
-        } else if matches!(v.link, Link::Connected) {
+        if matches!(v.link, Link::Connected) {
             self.power.acknowledged_crash = v.crash_sequence;
-            power::Position::On
-        } else if tripped {
-            power::Position::Tripped
-        } else if can_start(v) {
-            power::Position::Off
-        } else {
-            power::Position::Unavailable
-        };
+        }
+        let confirming = self.confirm.as_ref().and_then(|c| power::ResultCue::from_action(&c.action));
+        let position = self.power.position(v, confirming);
         let width = ui.available_width();
         let inline = width >= 430.;
         let rack = |this: &mut Hub, ui: &mut egui::Ui| {
             let enabled =
-                this.confirm.is_none() && ((ready && can_start(v) && v.retry.is_none()) || online);
+                this.confirm.is_none() && this.pending.is_none()
+                    && this.power.pending_cue().is_none()
+                    && ((ready && can_start(v) && v.retry.is_none()) || online);
             let gesture = this.power.show_compact(
                 ui,
                 position,
@@ -723,87 +716,122 @@ impl Hub {
                 this.send_power(v, action);
             }
             ui.add_space(3.);
-            let restart_ready =
-                online && v.owned && this.confirm.is_none() && this.pending.is_none();
-            let touch = this.confirm.is_none() && !this.quick.open;
-            let offline = stopped(v) && matches!(v.link, Link::Offline);
-            if power::push_button(
-                ui,
-                power::Push::Restart,
-                restart_ready,
-                touch,
-                this.reduced_motion,
-            )
-            .on_hover_text(if offline {
-                "Server offline. Restart will not send a command."
-            } else {
-                "Restart the managed server after a graceful shutdown."
-            })
-            .clicked()
-            {
-                power::play(this.power_audio, power::Sound::ButtonTap);
-                if !restart_ready {
-                    this.power.explain(
-                        ui.ctx(),
-                        if offline {
-                            "Server is offline. Restart was not sent."
-                        } else {
-                            "Restart needs an idle, managed server."
-                        },
-                    );
-                } else {
-                    let mode = if v.inventory.has_entries {
-                        Launch::Modded
+            // Keep the long save key directly under the two round caps, not
+            // under the lever or the status column. Its slot never changes size.
+            ui.vertical(|ui| {
+                ui.set_width(156. + ui.spacing().item_spacing.x);
+                ui.horizontal_top(|ui| {
+                    let restart_ready =
+                        online && v.owned && this.confirm.is_none() && this.pending.is_none()
+                            && this.power.pending_cue().is_none() && !v.stopping;
+                    let touch = this.confirm.is_none() && !this.quick.open;
+                    let offline = stopped(v) && matches!(v.link, Link::Offline);
+                    let restart_feedback = this.power.push_feedback(power::Push::Restart, confirming);
+                    if power::push_button(
+                        ui,
+                        power::Push::Restart,
+                        restart_ready,
+                        touch,
+                        this.reduced_motion,
+                        restart_feedback,
+                    )
+                    .on_hover_text(if offline {
+                        "Server offline. Restart will not send a command."
                     } else {
-                        Launch::Vanilla
-                    };
-                    this.ask(
-                        "Restart server?",
-                        "Shut down the supervised server and relaunch with the saved preferences.",
-                        "Restart server",
-                        Action::Stop {
-                            external: false,
-                            restart: Some(mode),
-                        },
-                    );
-                }
-            }
-            let force_ready = !offline
-                && !v.force_targets.is_empty()
-                && !v.busy
-                && this.pending.is_none()
-                && this.confirm.is_none()
-                && !v.steam_setup.running();
-            if power::push_button(
-                ui,
-                power::Push::ForceStop,
-                force_ready,
-                touch,
-                this.reduced_motion,
-            )
-            .on_hover_text(if force_ready {
-                "Emergency only: stops without waiting to save."
-            } else {
-                "Requires a verified running server process."
-            })
-            .clicked()
-            {
-                power::play(this.power_audio, power::Sound::ForceTap);
-                if !force_ready {
-                    this.power.explain(
-                        ui.ctx(),
-                        if offline {
-                            "Server is offline. Nothing to stop."
+                        "Restart the managed server after a graceful shutdown."
+                    })
+                    .clicked()
+                    {
+                        power::play(this.power_audio, power::Sound::ButtonTap);
+                        if !restart_ready {
+                            this.power.explain(
+                                ui.ctx(),
+                                if offline {
+                                    "Server is offline. Restart was not sent."
+                                } else {
+                                    "Restart needs an idle, managed server."
+                                },
+                            );
                         } else {
-                            "No verified server can be stopped now."
-                        },
-                    );
+                            let mode = if v.inventory.has_entries {
+                                Launch::Modded
+                            } else {
+                                Launch::Vanilla
+                            };
+                            this.ask(
+                                "Restart server?",
+                                "Shut down the supervised server and relaunch with the saved preferences.",
+                                "Restart server",
+                                Action::Stop {
+                                    external: false,
+                                    restart: Some(mode),
+                                },
+                            );
+                        }
+                    }
+                    let stop_feedback = this.power.push_feedback(power::Push::ForceStop, confirming);
+                    let force_ready = !stop_feedback.held && !offline
+                        && !v.force_targets.is_empty()
+                        && !v.busy
+                        && this.pending.is_none()
+                        && this.confirm.is_none()
+                        && !v.steam_setup.running();
+                    if power::push_button(
+                        ui,
+                        power::Push::ForceStop,
+                        force_ready,
+                        touch,
+                        this.reduced_motion,
+                        stop_feedback,
+                    )
+                    .on_hover_text(if force_ready {
+                        "Emergency only: stops without waiting to save."
+                    } else {
+                        "Requires a verified running server process."
+                    })
+                    .clicked()
+                    {
+                        if !force_ready {
+                            this.power.explain(
+                                ui.ctx(),
+                                if offline {
+                                    "Server is offline. Nothing to stop."
+                                } else {
+                                    "No verified server can be stopped now."
+                                },
+                            );
+                        } else {
+                            power::play(this.power_audio, power::Sound::ForceTap);
+                            this.ask("Force stop the server?",
+                            "Use this only if a normal Stop does not work. Players will be disconnected, and progress since the last save may be lost. SatisHost will not automatically restart this server.",
+                            "Stop immediately", Action::ForceStop(v.force_targets.clone()));
+                        }
+                    }
+                });
+                let available = this.power.quick_save.enabled(v, online && !this.quick.open
+                    && this.pending.is_none() && this.power.pending_cue().is_none() && this.confirm.is_none());
+                let response = power::save_button(ui, &this.power.quick_save, available, this.reduced_motion);
+                let response = response.on_hover_text(if this.power.quick_save.submission.is_some() {
+                    "Saving the active world. This does not overwrite any existing save."
+                } else if available {
+                    "Create a new save of the active world without overwriting an existing file."
                 } else {
-                    this.ask("Force stop the server?",
-                    "Use this only if a normal Stop does not work. Players will be disconnected, and progress since the last save may be lost. SatisHost will not automatically restart this server.",
-                    "Stop immediately", Action::ForceStop(v.force_targets.clone()));
+                    "A connected, running world is needed to save."
+                });
+                let activated = response.clicked() && available;
+                if let Some(cue) = this.power.quick_save.button_cue(ui, &response, available) {
+                    power::play(this.power_audio, cue);
                 }
-            }
+                if activated {
+                    match crate::steam::timestamp() {
+                        Ok(stamp) => {
+                            this.send(Action::Save(format!("SatisHost_Manual_{stamp}")));
+                            this.power.quick_save.submission = this.pending;
+                        }
+                        Err(error) => this.input_error = format!("Cannot name this save: {error}"),
+                    }
+                }
+            });
         };
         let facts = |this: &mut Hub, ui: &mut egui::Ui| {
             let w = ui.available_width().max(0.);
@@ -811,6 +839,7 @@ impl Hub {
             let (glyph, _, _, tint) = dashboard_art::status(v, tripped);
             let state = match position {
                 power::Position::Off => "Offline",
+                power::Position::On if !matches!(v.link, Link::Connected) => "Running",
                 power::Position::On => "Online",
                 power::Position::Starting => "Starting",
                 power::Position::Stopping => "Stopping",
@@ -822,9 +851,10 @@ impl Hub {
                 .on_hover_text(detail);
             let hint = this.power.explanation(ui.ctx()).unwrap_or(match position {
                 power::Position::Off => "Pull the handle down to start.",
+                power::Position::On if !matches!(v.link, Link::Connected) => "Waiting for a verified connection.",
                 power::Position::On => "Pull the handle up to stop.",
                 power::Position::Tripped => "Reset the handle before starting again.",
-                power::Position::Stopping => "Waiting for a graceful shutdown.",
+                power::Position::Stopping => "Waiting for the server process to exit.",
                 power::Position::Starting => "Waiting for the server.",
                 power::Position::Unavailable => "Power control is not available in this state.",
             });

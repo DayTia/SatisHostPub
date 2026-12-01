@@ -1,4 +1,6 @@
-use super::{Error, ErrorKind, Result, Signer, check_cancel, mkdir, valve};
+use super::{
+    Error, ErrorKind, Phase, Result, Signer, check_cancel, mkdir, runtime_progress, valve,
+};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::File;
@@ -235,7 +237,12 @@ fn environment(folder: &Path) -> Result<Vec<u16>> {
     Ok(block)
 }
 
-pub(super) fn quit(path: &Path, timeout: Duration, cancel: &AtomicBool) -> Result<u32> {
+pub(super) fn quit(
+    path: &Path,
+    timeout: Duration,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(Phase),
+) -> Result<u32> {
     let folder = path
         .parent()
         .ok_or_else(|| Error::new(ErrorKind::Storage, "SteamCMD needs a staging folder."))?;
@@ -291,11 +298,13 @@ pub(super) fn quit(path: &Path, timeout: Duration, cancel: &AtomicBool) -> Resul
     // The bootstrap can now update its own file. The loaded initial image was verified.
     drop(file);
     check_cancel(cancel)?;
+    let mut telemetry = runtime_progress::Log::from_current_end(folder);
     if unsafe { threads::ResumeThread(thread.0) } == u32::MAX {
         return Err(windows_error("Start the SteamCMD bootstrap"));
     }
 
     let started = Instant::now();
+    let mut last_poll = started;
     loop {
         check_cancel(cancel)?;
         let mut counts: jobs::JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { zeroed() };
@@ -312,6 +321,7 @@ pub(super) fn quit(path: &Path, timeout: Duration, cancel: &AtomicBool) -> Resul
             return Err(windows_error("Monitor the SteamCMD bootstrap"));
         }
         if counts.ActiveProcesses == 0 {
+            telemetry.poll(progress);
             break;
         }
         if started.elapsed() >= timeout {
@@ -319,6 +329,10 @@ pub(super) fn quit(path: &Path, timeout: Duration, cancel: &AtomicBool) -> Resul
                 ErrorKind::Timeout,
                 "SteamCMD did not finish its +quit command before the timeout.",
             ));
+        }
+        if last_poll.elapsed() >= Duration::from_millis(300) {
+            telemetry.poll(progress);
+            last_poll = Instant::now();
         }
         std::thread::sleep(Duration::from_millis(100));
     }

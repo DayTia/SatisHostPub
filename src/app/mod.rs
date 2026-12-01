@@ -538,7 +538,7 @@ impl Hub {
         let clear = self.pending.is_none();
         self.send(action);
         if clear && let (Some(kind), Some(before)) = (kind, self.pending) {
-            self.power.watch(kind, before, v.crash_sequence);
+            self.power.watch(kind, before, v);
             if kind == power::ResultCue::Start {
                 power::play(self.power_audio, power::Sound::Latch);
             }

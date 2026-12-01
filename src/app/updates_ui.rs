@@ -73,6 +73,147 @@ impl Tone {
     }
 }
 
+// These dimensions and colours mirror hazard_progress in the native Setup.
+const HAZARD_HEIGHT: f32 = 12.;
+const HAZARD_PITCH: f32 = 16.;
+const HAZARD_ORANGE_WIDTH: f32 = 9.;
+const HAZARD_TRACK: Color32 = Color32::from_gray(26);
+const HAZARD_DARK: Color32 = Color32::from_rgb(35, 30, 25);
+const HAZARD_HOT: Color32 = Color32::from_rgb(255, 155, 69);
+
+fn clip_stride(points: &[egui::Pos2], origin: egui::Pos2, edge: f32, sign: f32) -> Vec<egui::Pos2> {
+    let distance = |p: egui::Pos2| ((p.x - origin.x) + (p.y - origin.y) - edge) * sign;
+    let mut output = Vec::with_capacity(points.len());
+    if let Some(&last) = points.last() {
+        let (mut from, mut previous) = (last, distance(last));
+        for &to in points {
+            let current = distance(to);
+            if (previous < 0.) != (current < 0.) {
+                output.push(from.lerp(to, previous / (previous - current)));
+            }
+            if current >= 0. {
+                output.push(to);
+            }
+            from = to;
+            previous = current;
+        }
+    }
+    output
+}
+
+fn hazard_stripes(fill: egui::Rect, phase: f32) -> Vec<Vec<egui::Pos2>> {
+    let r = fill.height().min(fill.width()) / 2.;
+    let angles = [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)];
+    let mut outline = Vec::with_capacity(28);
+    for (index, (x, y)) in angles.into_iter().enumerate() {
+        let center = egui::pos2(
+            if x < 0. { fill.left() + r } else { fill.right() - r },
+            if y < 0. { fill.top() + r } else { fill.bottom() - r },
+        );
+        for step in 0..=6 {
+            let angle = (index as f32 - 2. + step as f32 / 6.) * std::f32::consts::FRAC_PI_2;
+            outline.push(center + r * egui::vec2(angle.cos(), angle.sin()));
+        }
+    }
+    (-1..((fill.width() + fill.height()) / HAZARD_PITCH).ceil() as i32)
+        .map(|i| {
+            let start = i as f32 * HAZARD_PITCH + phase;
+            let left = clip_stride(&outline, fill.min, start, 1.);
+            clip_stride(&left, fill.min, start + HAZARD_ORANGE_WIDTH, -1.)
+        })
+        .filter(|polygon| polygon.len() >= 3)
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+struct FillMotion {
+    from: f32,
+    to: f32,
+    started: f64,
+}
+
+impl FillMotion {
+    const SECONDS: f64 = 0.32;
+
+    fn sample(self, now: f64) -> f32 {
+        let t = ((now - self.started) / Self::SECONDS).clamp(0., 1.) as f32;
+        self.from + (self.to - self.from) * (t * t * (3. - 2. * t))
+    }
+
+    fn retarget(&mut self, to: f32, now: f64) {
+        if to != self.to {
+            self.from = self.sample(now);
+            self.to = to;
+            self.started = now;
+        }
+    }
+}
+
+/// Display a real phase-local percentage or a travelling segment, never a
+/// synthetic percentage. Reduced motion keeps both the fill and stripes static.
+pub(in crate::app) fn progress(ui: &mut Ui, phase: &str, percent: Option<f32>, reduced_motion: bool) {
+    let percent = percent.filter(|p| p.is_finite()).map(|p| p.clamp(0., 100.));
+    ui.add(egui::Label::new(display(phase, 14.)).wrap());
+    let caption = percent.map_or_else(
+        || "In progress".to_owned(),
+        |p| format!("{:.0}%", p.floor()),
+    );
+    let width = ui.available_width().max(0.);
+    // An unconstrained horizontal sub-layout inherits the whole vertical
+    // scroll lane. Reserve one text row so the caption and track stay together.
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, ui.text_style_height(&egui::TextStyle::Body)),
+        Layout::right_to_left(Align::Center),
+        |ui| {
+            ui.label(RichText::new(caption).color(if percent.is_some() { HAZARD_HOT } else { MUTED }));
+        },
+    );
+    let (track, response) = ui.allocate_exact_size(Vec2::new(width, HAZARD_HEIGHT), Sense::hover());
+    response.widget_info(|| {
+        let mut info = egui::WidgetInfo::labeled(egui::WidgetType::ProgressIndicator, ui.is_enabled(), phase);
+        info.value = percent.map(|p| f64::from(p.floor()));
+        info
+    });
+    let paint = ui.painter().with_clip_rect(track);
+    paint.rect_filled(track, HAZARD_HEIGHT / 2., HAZARD_TRACK);
+
+    let now = ui.input(|i| i.time);
+    let motion_id = response.id.with("updates-fill");
+    let (offset, span) = if let Some(p) = percent {
+        let shown = ui.ctx().data_mut(|data| {
+            let mut fill = FillMotion { from: p, to: p, started: now };
+            if !reduced_motion {
+                fill = data.get_temp(motion_id).unwrap_or(fill);
+                fill.retarget(p, now);
+            }
+            data.insert_temp(motion_id, fill);
+            fill.sample(now)
+        });
+        (0., width * shown / 100.)
+    } else {
+        ui.ctx().data_mut(|data| data.remove::<FillMotion>(motion_id));
+        let span = width * (142. / 632.);
+        let pos = if reduced_motion { 0. } else { 0.5 + 0.5 * (now * 2.6).sin() as f32 };
+        ((width - span) * pos, span)
+    };
+    let phase = if !reduced_motion && (span > 0. || percent.is_some_and(|p| p > 0.)) {
+        ui.ctx().request_repaint_after(Duration::from_millis(33));
+        (now * 42.).rem_euclid(f64::from(HAZARD_PITCH)) as f32
+    } else {
+        0.
+    };
+    if span > 0. {
+        let fill = egui::Rect::from_min_size(
+            track.left_top() + egui::vec2(offset, 0.),
+            egui::vec2(span, HAZARD_HEIGHT),
+        );
+        paint.rect_filled(fill, span.min(HAZARD_HEIGHT) / 2., HAZARD_DARK);
+        for stripe in hazard_stripes(fill, phase) {
+            paint.add(egui::Shape::convex_polygon(stripe, HAZARD_HOT, Stroke::NONE));
+        }
+    }
+}
+
 pub(super) fn badge(ui: &mut Ui, text: &str, tone: Tone) {
     let (glyph, fill, ink) = tone.visual();
     let font = FontId::new(12., heading_font());
@@ -178,70 +319,13 @@ pub(super) fn space_to(ui: &mut Ui, top: f32, relative: f32) {
     ui.add_space((top + relative - ui.cursor().top()).max(0.));
 }
 
-/// When space is limited, stack cards instead of reducing the string and
-/// action area or introducing a horizontal scrollbar.
-pub(super) fn row<S>(
+/// Draw each card once, then size both backgrounds to the taller measured
+/// content. Compact windows stack the cards instead.
+pub(super) fn paired_cards<S>(
     ui: &mut Ui,
     state: &mut S,
-    left: impl FnOnce(&mut S, &mut Ui, bool),
-    right: impl FnOnce(&mut S, &mut Ui, bool),
-) {
-    let width = visible_row_width(ui);
-    if width < 740. {
-        left(state, ui, false);
-        ui.add_space(12.);
-        right(state, ui, false);
-        return;
-    }
-
-    // Fixed starting positions are calculated from the visible viewport,
-    // not from whatever width the first card reports after layout.
-    const GAP: f32 = 16.;
-    const MIN_RIGHT: f32 = 258.;
-    let right_width = ((width - GAP) * 0.345).round().max(MIN_RIGHT);
-    let left_width = width - GAP - right_width;
-    let start = ui.available_rect_before_wrap();
-    let left_rect = egui::Rect::from_min_max(
-        start.min,
-        egui::pos2(start.left() + left_width, start.bottom()),
-    );
-    let right_rect = egui::Rect::from_min_max(
-        egui::pos2(left_rect.right() + GAP, start.top()),
-        egui::pos2(start.left() + width, start.bottom()),
-    );
-    let row_id = ui.next_auto_id();
-    let column = |ui: &mut Ui, label, bounds: egui::Rect| {
-        let mut child = ui.new_child(
-            egui::UiBuilder::new()
-                .id_salt(row_id.with(label))
-                .max_rect(bounds)
-                .layout(Layout::top_down(Align::Min)),
-        );
-        child.set_width(bounds.width());
-        // Text, error strings and executable paths must not resize a lane.
-        child.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-        child
-    };
-    let mut lhs = column(ui, "updates-left", left_rect);
-    left(state, &mut lhs, true);
-    let mut rhs = column(ui, "updates-right", right_rect);
-    right(state, &mut rhs, true);
-    ui.advance_cursor_after_rect(egui::Rect::from_min_max(
-        start.min,
-        egui::pos2(
-            right_rect.right(),
-            lhs.min_rect().bottom().max(rhs.min_rect().bottom()),
-        ),
-    ));
-}
-
-/// Equal cards once there is room for both SteamCMD paths. Draw the two
-/// children once (including input), then give both backgrounds the tallest
-/// measured content height. A repair review can be longer than the adjacent
-/// executable card; it must not enlarge just the one tile or cover the next row.
-pub(super) fn steamcmd_cards<S>(
-    ui: &mut Ui,
-    state: &mut S,
+    min_height: f32,
+    right_share: f32,
     left: impl FnOnce(&mut S, &mut Ui, bool, f32),
     right: impl FnOnce(&mut S, &mut Ui, bool, f32),
 ) {
@@ -253,7 +337,9 @@ pub(super) fn steamcmd_cards<S>(
         panel(ui, 0., |ui, top| right(state, ui, false, top));
         return;
     }
-    let width_each = (width - GAP) * 0.5;
+    let right_width = ((width - GAP) * right_share).max(258.);
+    let widths = [width - GAP - right_width, right_width];
+    let lane_offset = |i: usize| if i == 0 { 0. } else { widths[0] + GAP };
     let origin = ui.next_widget_position();
     let id = ui.next_auto_id();
     let painter = ui.painter();
@@ -264,10 +350,10 @@ pub(super) fn steamcmd_cards<S>(
     ];
     let inner_pad = egui::vec2(16., 16.);
     let column = |ui: &mut Ui, idx: usize| {
-        let lane = origin + egui::vec2(idx as f32 * (width_each + GAP), 0.);
+        let lane = origin + egui::vec2(lane_offset(idx), 0.);
         let slot = egui::Rect::from_min_max(
             lane + inner_pad,
-            egui::pos2(lane.x + width_each - inner_pad.x, ui.clip_rect().bottom().max(lane.y + inner_pad.y)),
+            egui::pos2(lane.x + widths[idx] - inner_pad.x, ui.clip_rect().bottom().max(lane.y + inner_pad.y)),
         );
         let mut child = ui.new_child(egui::UiBuilder::new().id_salt(id.with(idx))
             .max_rect(slot).layout(Layout::top_down(Align::Min)));
@@ -288,12 +374,12 @@ pub(super) fn steamcmd_cards<S>(
     let mut rhs = column(ui, 1);
     let top = rhs.cursor().top();
     right(state, &mut rhs, true, top);
-    let bottom = (origin.y + 305.)
+    let bottom = (origin.y + min_height)
         .max(lhs.min_rect().bottom().max(rhs.min_rect().bottom()) + inner_pad.y);
     for (i, background) in backgrounds.into_iter().enumerate() {
-        let x = origin.x + i as f32 * (width_each + GAP);
+        let x = origin.x + lane_offset(i);
         ui.painter().set(background, egui::Shape::rect_filled(
-            egui::Rect::from_min_max(egui::pos2(x, origin.y), egui::pos2(x + width_each, bottom)),
+            egui::Rect::from_min_max(egui::pos2(x, origin.y), egui::pos2(x + widths[i], bottom)),
             14., PANEL,
         ));
     }
@@ -579,7 +665,7 @@ mod tests {
         (hub, view)
     }
 
-    fn paint(hub: &mut Hub, view: &View, width: f32) -> Vec<(String, Rect)> {
+    fn paint_shapes(hub: &mut Hub, view: &View, width: f32) -> Vec<egui::epaint::ClippedShape> {
         let ctx = egui::Context::default();
         theme(&ctx);
         let mut out = egui::FullOutput::default();
@@ -601,6 +687,10 @@ mod tests {
             );
         }
         out.shapes
+    }
+
+    fn paint(hub: &mut Hub, view: &View, width: f32) -> Vec<(String, Rect)> {
+        paint_shapes(hub, view, width)
             .iter()
             .filter_map(|shape| {
                 if let egui::Shape::Text(text) = &shape.shape {
@@ -649,6 +739,189 @@ mod tests {
             if matches!(view.steam_check, Check::Running | Check::Failed(_)) {
                 assert!(!drawn.iter().any(|(text, _)| text == latest));
             }
+        }
+    }
+
+    #[test]
+    fn update_cards_align_and_preview_buttons_remain_visible_while_online() {
+        let (mut hub, mut v) = fixture(Check::Verified, "26728027");
+        v.owned = true;
+        v.link = Link::Connected;
+        for width in [760., 1016.] {
+            let shapes = paint_shapes(&mut hub, &v, width);
+            let cards: Vec<_> = shapes.iter().filter_map(|shape| {
+                match &shape.shape {
+                    egui::Shape::Rect(r) if r.fill == PANEL && r.corner_radius.nw == 14 =>
+                        Some(r.rect),
+                    _ => None,
+                }
+            }).collect();
+            assert_eq!(cards.len(), 4);
+            for pair in cards.chunks_exact(2) {
+                assert!((pair[0].top() - pair[1].top()).abs() < 1.);
+                assert!((pair[0].bottom() - pair[1].bottom()).abs() < 1.);
+            }
+        }
+        assert!(!paint(&mut hub, &v, 1016.).iter().any(|(name, _)| name == "Preview server update"));
+        hub.simulated_power = true;
+        assert!(label(&paint(&mut hub, &v, 1016.), "Preview server update").is_positive());
+        hub.steam_setup = true;
+        assert!(label(&paint(&mut hub, &v, 1016.), "Preview SteamCMD progress").is_positive());
+    }
+
+    #[test]
+    fn online_preview_buttons_send_their_demo_action_without_a_shutdown() {
+        for (steamcmd, title) in [
+            (false, "Preview server update"),
+            (true, "Preview SteamCMD progress"),
+        ] {
+            let (mut hub, mut v) = fixture(Check::Verified, "26728027");
+            v.owned = true;
+            v.link = Link::Connected;
+            hub.simulated_power = true;
+            hub.steam_setup = steamcmd;
+            let (tx, rx) = mpsc::channel();
+            hub.core.tx = tx;
+            let point = label(&paint(&mut hub, &v, 1016.), title).center();
+            let ctx = egui::Context::default();
+            theme(&ctx);
+            for (i, pressed) in [None, Some(true), Some(false)].into_iter().enumerate() {
+                let mut events = vec![egui::Event::PointerMoved(point)];
+                if let Some(pressed) = pressed {
+                    events.push(egui::Event::PointerButton {
+                        pos: point,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                let _ = ctx.run(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1016., 960.))),
+                    time: Some(0.1 * i as f64),
+                    events,
+                    ..Default::default()
+                }, |ctx| {
+                    egui::CentralPanel::default().frame(Frame::new().fill(BASE))
+                        .show(ctx, |ui| hub.steam(ui, &v, true));
+                });
+            }
+            let action = rx.try_recv().expect("preview action should be dispatched from the visible button");
+            assert!(if steamcmd {
+                matches!(action, Action::InstallSteamCmd(ref id) if id == "preview-steamcmd")
+            } else {
+                matches!(action, Action::Update { idle: false })
+            });
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn hazard_fill_never_crosses_measured_edge_or_rounded_ends() {
+        for width in [1.5, 8., 12., 120., 530.] {
+            let fill = Rect::from_min_size(egui::pos2(57., 12.), Vec2::new(width, HAZARD_HEIGHT));
+            let r = width.min(HAZARD_HEIGHT) / 2.;
+            let inner = fill.shrink(r);
+            let polygons = hazard_stripes(fill, 7.5);
+            if width >= 12. { assert!(!polygons.is_empty()); }
+            for polygon in polygons {
+                for p in polygon {
+                    assert!(fill.expand(0.01).contains(p));
+                    assert!(inner.clamp(p).distance(p) <= r + 0.01);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn painted_progress_eases_to_measured_target_and_stripes_move_without_growth() {
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        let render = |time, value, reduced| {
+            let out = ctx.run(egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(400., 160.))),
+                ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    progress(ui, "Downloading", Some(value), reduced);
+                });
+            });
+            let width = out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) if rect.fill == HAZARD_DARK => Some(rect.rect.width()),
+                _ => None,
+            }).expect("painted fill");
+            let stripes = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Path(path) if path.fill == HAZARD_HOT => Some(path.points.clone()),
+                _ => None,
+            }).collect::<Vec<_>>();
+            (width, stripes)
+        };
+        let (start, _) = render(1., 20., false);
+        let (retarget, _) = render(1.05, 80., false);
+        let (middle, _) = render(1.21, 80., false);
+        let (end, stripes) = render(1.41, 80., false);
+        assert!((retarget - start).abs() < 0.01);
+        assert!(start < middle && middle < end);
+        let (still, moving_stripes) = render(1.46, 80., false);
+        assert!((still - end).abs() < 0.01);
+        assert_ne!(stripes, moving_stripes);
+        let (immediate, static_stripes) = render(1.51, 60., true);
+        assert!((immediate / end - 0.75).abs() < 0.01);
+        assert_eq!(static_stripes, render(1.56, 60., true).1);
+    }
+
+    #[test]
+    fn unknown_total_shows_the_striped_segment_without_a_percentage() {
+        let (mut hub, mut v) = fixture(Check::Verified, "26728027");
+        v.server_updating = true;
+        v.busy = true;
+        hub.reduced_motion = true;
+        let text = paint(&mut hub, &v, 380.);
+        assert!(label(&text, "In progress").is_positive());
+        assert!(!text.iter().any(|(s, _)| s.ends_with('%')));
+        assert!(paint_shapes(&mut hub, &v, 380.).iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Path(poly) if poly.fill == HAZARD_HOT)
+        }));
+    }
+
+    #[test]
+    fn download_percentages_are_visible_inside_their_update_cards() {
+        use crate::installer::{Intent, Phase, Plan, Status};
+        for width in [380., 1016.] {
+            let (mut hub, mut v) = fixture(Check::Verified, "26728027");
+            v.server_updating = true;
+            v.busy = true;
+            v.notice = "Preparing a staged install".into();
+            hub.core.log.add("HUB", &v.notice);
+            hub.core.log.add("STEAM OUT", "Update state (0x61) downloading, progress: 48.00");
+            let drawn = paint(&mut hub, &v, width);
+            let pct = label(&drawn, "48%");
+            let phase = label(&drawn, "Downloading server files");
+            assert!(pct.top() > phase.top() && pct.right() <= width);
+            assert!(pct.top() - phase.bottom() < 28., "server caption escaped its row");
+            if width >= 740. {
+                assert!(label(&drawn, "Version snapshots").top() < 430., "progress pushed the next row offscreen");
+            }
+
+            hub.steam_setup = true;
+            v.server_updating = false;
+            v.steam_setup = Status::Running {
+                phase: Phase::Downloading(Some(72)),
+                cancelling: false,
+                plan: Plan {
+                    id: "layout-demo".into(),
+                    intent: Intent::Install,
+                    previous_override: None,
+                    previous_selection: None,
+                },
+            };
+            let drawn = paint(&mut hub, &v, width);
+            let pct = label(&drawn, "72%");
+            let phase = label(&drawn, "Downloading Valve SteamCMD");
+            assert!(pct.top() > phase.top() && pct.right() <= width);
+            assert!(pct.top() - phase.bottom() < 28., "SteamCMD caption escaped its row");
+            assert!(label(&drawn, "Cancel setup").top() - phase.bottom() < 105., "SteamCMD progress pushed away its action");
+            assert!(!drawn.iter().any(|(text, _)| text == "48%"));
         }
     }
 

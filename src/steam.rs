@@ -29,6 +29,17 @@ pub struct Executable {
     pub file: std::result::Result<FileStamp, String>,
 }
 
+impl Executable {
+    // For the in-memory UI preview only; this path is never executed.
+    pub(crate) fn preview() -> Self {
+        Self {
+            path: PathBuf::from(r"C:\SatisHost Preview\SteamCMD\steamcmd.exe"),
+            overridden: false,
+            file: Ok(FileStamp { size: 0, modified: None }),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileStamp {
     size: u64,

@@ -1,4 +1,8 @@
-use crate::{installer::Status, process::LogLine, worker::View};
+use crate::{
+    installer::{Phase, Status},
+    process::LogLine,
+    worker::View,
+};
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct Report {
@@ -24,12 +28,13 @@ fn steam_progress(line: &str) -> Option<Report> {
         let Some((phase, remaining)) = chunk.split_once(", progress:") else {
             continue;
         };
-        let percent = remaining
+        let Some(percent) = remaining
             .split_whitespace()
-            .next()?
-            .trim_end_matches('%')
-            .parse::<f32>()
-            .ok()?;
+            .next()
+            .and_then(|value| value.trim_end_matches('%').parse::<f32>().ok())
+        else {
+            continue;
+        };
         if !(0.0..=100.0).contains(&percent) {
             continue;
         }
@@ -60,16 +65,22 @@ pub(crate) fn current(view: &View, log: &[LogLine]) -> Report {
             } else {
                 phase.label()
             },
-            None,
+            match (cancelling, phase) {
+                (false, Phase::Downloading(Some(percent)) | Phase::RuntimeDownload(percent)) => {
+                    Some(f32::from(percent))
+                }
+                _ => None,
+            },
         );
     }
     // Steam output is scoped to the current explicit app_update, not a prior run
     // or the metadata/bootstrap command.
     if view.notice.starts_with("Preparing a staged install") {
+        let mut waiting = false;
         for line in log.iter().rev() {
             match line.source {
                 "HUB" if line.text.starts_with("SteamCMD is still running") => {
-                    return Report::new(&line.text, None);
+                    waiting = true;
                 }
                 "HUB" if line.text.starts_with("Active Steam build") => {
                     return Report::new("Finishing the server installation", None);
@@ -92,14 +103,27 @@ pub(crate) fn current(view: &View, log: &[LogLine]) -> Report {
                     if line.text.starts_with("Success! App '1690800'") {
                         return Report::new("Checking the downloaded server files", None);
                     }
-                    if let Some(report) = steam_progress(&line.text) {
+                    if let Some(mut report) = steam_progress(&line.text) {
+                        if waiting {
+                            report.label.push_str(" (last reported)");
+                        }
                         return report;
                     }
                 }
                 _ => {}
             }
         }
-        return Report::new("Preparing the server download", None);
+        return Report::new(
+            if waiting {
+                "Waiting for SteamCMD progress"
+            } else {
+                "Preparing the server download"
+            },
+            None,
+        );
+    }
+    if view.server_updating {
+        return Report::new("Checking Steam for the target server build", None);
     }
     if view.first_installing || view.busy {
         for line in log.iter().rev() {
@@ -134,6 +158,40 @@ pub(crate) fn current(view: &View, log: &[LogLine]) -> Report {
 mod tests {
     use super::*;
     #[test]
+    fn steamcmd_reports_measured_archive_and_runtime_but_not_guesses() {
+        use crate::installer::{Intent, Plan};
+
+        let report = |phase, cancelling| {
+            current(
+                &View {
+                    steam_setup: Status::Running {
+                        plan: Plan {
+                            id: "test".into(),
+                            intent: Intent::Install,
+                            previous_override: None,
+                            previous_selection: None,
+                        },
+                        phase,
+                        cancelling,
+                    },
+                    ..View::default()
+                },
+                &[],
+            )
+        };
+        assert_eq!(
+            report(Phase::Downloading(Some(42)), false).percent,
+            Some(42.)
+        );
+        assert_eq!(report(Phase::Downloading(None), false).percent, None);
+        assert_eq!(report(Phase::Bootstrap, false).percent, None);
+        assert_eq!(report(Phase::RuntimeDownload(57), false).percent, Some(57.));
+        assert_eq!(report(Phase::RuntimeInstalling, false).percent, None);
+        assert_eq!(report(Phase::RuntimeDownload(57), true).percent, None);
+        assert_eq!(report(Phase::Downloading(Some(42)), true).percent, None);
+    }
+
+    #[test]
     fn uses_only_real_progress_for_this_server_download() {
         let line = |source, text: &str| LogLine {
             time: String::new(),
@@ -159,6 +217,16 @@ mod tests {
         assert_eq!(current(&v, &logs).percent, Some(21.25));
         assert_eq!(current(&v, &logs[..3]).percent, None);
         assert_eq!(current(&v, &logs[..2]).percent, None);
+        let mut stalled = logs.to_vec();
+        stalled.push(line(
+            "HUB",
+            "SteamCMD is still running; no new progress has been reported.",
+        ));
+        let last = current(&v, &stalled);
+        assert_eq!(last.percent, Some(21.25));
+        assert!(last.label.contains("last reported"));
+        stalled.push(line("HUB", "Checking the downloaded server files"));
+        assert_eq!(current(&v, &stalled).percent, None);
         assert_eq!(steam_progress("Update state (0x81) verifying update, progress: 98.8 (3 / 4)\rUpdate state (0x81) verifying update, progress: 100.0 (4 / 4)").unwrap().label, "Verifying server files");
         assert_eq!(
             steam_progress("Update state (0x61) downloading, progress: NaN (3 / 4)"),

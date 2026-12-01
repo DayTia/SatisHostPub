@@ -263,8 +263,15 @@ fn external_stop_and_supervised_modded_restart_send_distinct_requests() {
             restart: None
         })
     ));
+    // The first action really stops the external process before the second
+    // scenario switches to a newly launched, supervised server.
     screen.change(|v| {
         v.completed += 1;
+        v.link = Link::Offline;
+        v.processes.exact.clear();
+    });
+    screen.change(|v| {
+        v.link = Link::Connected;
         v.owned = true;
         v.inventory.has_entries = true;
     });
@@ -1711,7 +1718,7 @@ fn server_success_sounds_require_acknowledged_lifecycle_and_play_once() {
     let mut v = stopped_install();
     v.owned = true;
     v.link = Link::Connected;
-    power.watch(ResultCue::Restart, 0, 0);
+    power.watch(ResultCue::Restart, 0, &v);
     v.completed = 1;
     assert_eq!(power.observe_result(&v), None);
     v.link = Link::Starting;
@@ -1719,13 +1726,13 @@ fn server_success_sounds_require_acknowledged_lifecycle_and_play_once() {
     v.link = Link::Connected;
     assert_eq!(power.observe_result(&v), Some(Sound::Restart));
     assert_eq!(power.observe_result(&v), None);
-    power.watch(ResultCue::ForceStop, 1, 0);
+    power.watch(ResultCue::ForceStop, 1, &v);
     v.owned = false;
     v.link = Link::Offline;
     assert_eq!(power.observe_result(&v), None);
     v.completed = 2;
     assert_eq!(power.observe_result(&v), Some(Sound::Stop));
-    power.watch(ResultCue::Start, 2, 0);
+    power.watch(ResultCue::Start, 2, &v);
     v.completed = 3;
     v.error = true;
     assert_eq!(power.observe_result(&v), None);
@@ -2150,4 +2157,94 @@ fn capture_graphite_layout() {
             }
         }
     }
+}
+
+#[test]
+fn save_world_audio_tracks_press_and_release_once() {
+    use power::Sound::{SavePress, SaveRelease};
+    let mut screen = Screen::new(stopped_install(), Vec2::new(1200., 800.));
+    screen.hub.power_audio = false;
+    screen.change(|v| power_preview::world(v, true));
+    let pos = screen.labels.iter().find(|(label, _)| label == "Save World").unwrap().1.center();
+    let button = |pressed, pos| egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+    };
+    screen.frame(vec![egui::Event::PointerMoved(pos), button(true, pos)]);
+    assert_eq!(screen.hub.power.quick_save.button_cues, [SavePress]);
+    assert!(screen.rx.try_recv().is_err());
+    screen.settle();
+    assert_eq!(screen.hub.power.quick_save.button_cues, [SavePress], "holding is silent");
+    screen.frame(vec![button(false, pos)]);
+    assert_eq!(screen.hub.power.quick_save.button_cues, [SavePress, SaveRelease]);
+    assert!(matches!(screen.rx.try_recv(), Ok(Action::Save(_))));
+    screen.settle();
+    assert_eq!(screen.hub.power.quick_save.button_cues, [SavePress, SaveRelease]);
+
+    screen.change(|v| { v.busy = false; v.completed += 1; });
+    let pos = screen.labels.iter().find(|(label, _)| label == "Saved").unwrap().1.center();
+    let outside = egui::pos2(1160., 690.);
+    screen.frame(vec![egui::Event::PointerMoved(pos), button(true, pos)]);
+    screen.frame(vec![egui::Event::PointerMoved(outside)]);
+    screen.settle();
+    assert_eq!(screen.hub.power.quick_save.button_cues, [SavePress, SaveRelease, SavePress]);
+    screen.frame(vec![button(false, outside)]);
+    assert_eq!(screen.hub.power.quick_save.button_cues, [SavePress, SaveRelease, SavePress, SaveRelease]);
+    assert!(screen.rx.try_recv().is_err(), "release outside does not save");
+}
+
+#[test]
+fn save_world_fast_tap_does_not_play_both_cues_in_the_same_frame() {
+    use power::Sound::{SavePress, SaveRelease};
+    let mut screen = Screen::new(stopped_install(), Vec2::new(1200., 800.));
+    screen.hub.power_audio = false;
+    screen.change(|v| power_preview::world(v, true));
+    let pos = screen.labels.iter().find(|(label, _)| label == "Save World").unwrap().1.center();
+    let button = |pressed| egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+    };
+    screen.frame(vec![egui::Event::PointerMoved(pos), button(true), button(false)]);
+    assert_eq!(screen.hub.power.quick_save.button_cues, [SavePress]);
+    assert!(matches!(screen.rx.try_recv(), Ok(Action::Save(_))));
+    screen.frame(vec![]);
+    assert_eq!(screen.hub.power.quick_save.button_cues, [SavePress], "at 100 ms the second sound is still queued");
+    screen.frame(vec![]);
+    assert_eq!(screen.hub.power.quick_save.button_cues, [SavePress], "allow for Windows cold-start audio latency");
+    screen.frame(vec![]);
+    assert_eq!(screen.hub.power.quick_save.button_cues, [SavePress, SaveRelease]);
+    screen.settle();
+    assert_eq!(screen.hub.power.quick_save.button_cues, [SavePress, SaveRelease]);
+}
+
+#[test]
+fn dashboard_save_world_sits_under_both_caps_and_waits_for_the_worker() {
+    let mut screen = Screen::new(stopped_install(), Vec2::new(1200., 800.));
+    let rect = |s: &Screen, name: &str| {
+        s.labels.iter().find(|(label, _)| label == name).expect(name).1
+    };
+    let save = rect(&screen, "Save World");
+    let restart = rect(&screen, "Restart");
+    let force = rect(&screen, "Force stop");
+    assert!(save.top() >= restart.bottom().max(force.bottom()));
+    assert!(save.center().x > restart.center().x && save.center().x < force.center().x);
+    screen.click("Save World");
+    assert!(screen.rx.try_recv().is_err(), "offline must not submit");
+    screen.change(|v| power_preview::world(v, true));
+    screen.change(|v| v.game.as_mut().unwrap().is_game_running = Some(false));
+    screen.click("Save World");
+    assert!(screen.rx.try_recv().is_err(), "no active world");
+    screen.change(|v| v.game.as_mut().unwrap().is_game_running = Some(true));
+    screen.click("Save World");
+    let Ok(Action::Save(name)) = screen.rx.try_recv() else { panic!("expected Save action") };
+    assert!(name.starts_with("SatisHost_Manual_") && files::save_name(&name).is_ok());
+    assert!(screen.has("Saving..."));
+    screen.click("Saving...");
+    assert!(screen.rx.try_recv().is_err(), "do not duplicate while pending");
+    screen.change(|v| v.busy = true);
+    assert!(screen.has("Saving..."));
+    screen.change(|v| {v.busy = false; v.completed += 1;});
+    assert!(screen.has("Saved"));
+    screen.click("Saved");
+    assert!(matches!(screen.rx.try_recv(), Ok(Action::Save(_))));
+    screen.change(|v| {v.completed += 1; v.error = true;});
+    assert!(screen.has("Save failed"));
 }

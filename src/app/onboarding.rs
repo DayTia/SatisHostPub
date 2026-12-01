@@ -754,13 +754,9 @@ impl Hub {
             && self.pending.is_none()
             && dashboard::can_start(v)
             && v.retry.is_none();
-        let position = if matches!(v.link, Link::Starting) {
-            power::Position::Starting
-        } else if dashboard::can_start(v) {
-            power::Position::Off
-        } else {
-            power::Position::Unavailable
-        };
+        let confirming = self.confirm.as_ref().and_then(|c| power::ResultCue::from_action(&c.action));
+        let position = self.power.position(v, confirming);
+        let operable = operable && position == power::Position::Off;
         // Keep both centerline labels and the grip above the footer on short Windows layouts.
         let compact = ui.ctx().screen_rect().height() < 630. || ui.available_width() < 490.;
         let plate_width = if compact { 70. } else { 102. };
@@ -792,7 +788,7 @@ impl Hub {
                     .size(15.)
                     .color(if operable { ORANGE } else { MUTED }),
             );
-            let hint = if matches!(v.link, Link::Starting) {
+            let hint = if position == power::Position::Starting {
                 "Waiting for the server to start."
             } else {
                 // The access row explains why startup is unavailable. Keep
@@ -814,35 +810,7 @@ impl Hub {
         ));
         if v.first_installing {
             let report = crate::install_status::current(v, &self.core.log.recent(70));
-            ui.label(RichText::new(&report.label).size(16.).color(TEXT));
-            if let Some(pct) = report.percent {
-                ui.add(
-                    egui::ProgressBar::new(pct / 100.0)
-                        .fill(ORANGE)
-                        .desired_height(12.)
-                        .text(format!("{pct:.0}%")),
-                );
-            } else {
-                let width = ui.available_width().max(12.);
-                let (track, _) = ui.allocate_exact_size(Vec2::new(width, 8.), egui::Sense::hover());
-                ui.painter().rect_filled(track, 4., WELL);
-                let x = if self.reduced_motion {
-                    0.
-                } else {
-                    ui.ctx().request_repaint_after(Duration::from_millis(30));
-                    ui.input(|i| (1.0 - (i.time * 3.0).cos()) as f32 * 0.5)
-                };
-                let slug = track.width() * 0.27;
-                let left = track.left() + x * (track.width() - slug);
-                ui.painter().rect_filled(
-                    egui::Rect::from_min_size(
-                        egui::pos2(left, track.top()),
-                        Vec2::new(slug, track.height()),
-                    ),
-                    4.,
-                    ORANGE,
-                );
-            }
+            pages::updates_ui::progress(ui, &report.label, report.percent, self.reduced_motion);
             muted(
                 ui,
                 "Steam can report a new percentage for each stage. The game does not start automatically.",

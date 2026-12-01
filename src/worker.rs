@@ -88,6 +88,7 @@ pub struct View {
     pub staged_mods: Option<PathBuf>,
     pub staged_mod_plan: Option<mod_staging::Plan>,
     pub first_installing: bool,
+    pub server_updating: bool,
     pub net_tuning: Option<network_tuning::Snapshot>,
     pub steam: Option<steam::Executable>,
     pub steam_check: steam::Check,
@@ -2222,6 +2223,7 @@ impl Worker {
     fn run_update(&mut self, automatic: bool) -> Result<()> {
         self.stopped()?;
         let config = self.view.config.clone();
+        self.view.server_updating = true;
         self.view.busy = true;
         self.publish();
         let result = (|| -> Result<()> {
@@ -2269,6 +2271,7 @@ impl Worker {
             ));
             Ok(())
         })();
+        self.view.server_updating = false;
         self.view.busy = false;
         self.refresh();
         if let Err(error) = &result

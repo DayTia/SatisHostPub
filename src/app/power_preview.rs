@@ -284,6 +284,139 @@ fn quick_preview_action(
     true
 }
 
+fn updates_preview_action(
+    action: &Action,
+    published: &Mutex<Arc<View>>,
+    repaint: &egui::Context,
+    log: &Log,
+    rx: &mpsc::Receiver<Action>,
+) -> bool {
+    use crate::installer::{Phase, Plan, Status};
+    let transition = |apply: &dyn Fn(&mut View)| {
+        apply(Arc::make_mut(&mut published.lock().unwrap()));
+        repaint.request_repaint();
+    };
+    let finish = |notice: &str| {
+        transition(&|v| {
+            v.server_updating = false;
+            v.busy = false;
+            v.notice = notice.into();
+            v.completed += 1;
+        });
+        log.add("HUB", notice);
+    };
+    match action {
+        Action::Update { idle: false } => {
+            const BEGIN: &str = "Preparing a staged install (preview only)";
+            log.add("HUB", BEGIN);
+            transition(&|v| {
+                v.server_updating = true;
+                v.busy = true;
+                v.notice = BEGIN.into();
+            });
+            for (phase, code, samples) in [
+                ("downloading", "61", &[2, 15, 32, 47, 61, 82, 95, 100][..]),
+                ("verifying", "81", &[20, 55, 80, 100][..]),
+            ] {
+                for percent in samples {
+                    log.add(
+                        "STEAM OUT",
+                        format!("Update state (0x{code}) {phase}, progress: {percent}.00"),
+                    );
+                    repaint.request_repaint();
+                    std::thread::sleep(Duration::from_millis(740));
+                }
+            }
+            log.add("HUB", "Checking the downloaded server files");
+            repaint.request_repaint();
+            std::thread::sleep(Duration::from_millis(620));
+            // Leave the demo build available so the test can be repeated.
+            finish("Demo update completed. No server files were touched.");
+        }
+        Action::Save(name) => {
+            transition(&|v| {
+                v.busy = true;
+                v.notice = "Saving the demo world".into();
+            });
+            std::thread::sleep(Duration::from_millis(1_250));
+            transition(&|v| {
+                if let Some(session) = v.sessions.as_mut().and_then(|sessions| sessions.sessions.first_mut())
+                    && let Some(mut header) = session.save_headers.first().cloned()
+                {
+                    header.save_name = name.to_owned();
+                    session.save_headers.insert(0, header);
+                }
+            });
+            finish(&format!("Saved {name} in the demo. No real file was written."));
+        }
+        Action::ReviewSteamCmd(intent) => {
+            transition(&|v| {
+                v.steam_setup = Status::Review(Plan {
+                    id: "preview-steamcmd".into(),
+                    intent: *intent,
+                    previous_override: None,
+                    previous_selection: v.steam.as_ref().map(|exe| exe.path.clone()),
+                });
+            });
+            finish("Demo SteamCMD setup is ready to review.");
+        }
+        Action::CancelSteamCmd => {
+            transition(&|v| v.steam_setup = Status::Idle);
+            finish("Demo SteamCMD setup cancelled.");
+        }
+        Action::InstallSteamCmd(id) if id == "preview-steamcmd" => {
+            let plan = match &published.lock().unwrap().steam_setup {
+                Status::Review(plan) => plan.clone(),
+                _ => Plan {
+                    id: id.to_owned(),
+                    intent: crate::installer::Intent::Repair,
+                    previous_override: None,
+                    previous_selection: None,
+                },
+            };
+            let phases = [
+                Phase::Downloading(None),
+                Phase::Downloading(Some(4)),
+                Phase::Downloading(Some(23)),
+                Phase::Downloading(Some(48)),
+                Phase::Downloading(Some(72)),
+                Phase::Downloading(Some(100)),
+                Phase::Extracting,
+                Phase::Bootstrap,
+                Phase::RuntimeDownload(15),
+                Phase::RuntimeDownload(44),
+                Phase::RuntimeDownload(86),
+                Phase::RuntimeInstalling,
+                Phase::HealthCheck,
+            ];
+            for (step, phase) in phases.into_iter().enumerate() {
+                transition(&|v| {
+                    v.steam_setup = Status::Running {
+                        plan: plan.clone(),
+                        phase,
+                        cancelling: false,
+                    };
+                    if step == 0 {
+                        // Production allows cancel after acknowledging the start.
+                        v.completed += 1;
+                    }
+                });
+                if matches!(rx.recv_timeout(Duration::from_millis(700)), Ok(Action::CancelSteamCmd)) {
+                    transition(&|v| v.steam_setup = Status::Cancelled(plan.clone()));
+                    finish("Demo SteamCMD setup cancelled.");
+                    return true;
+                }
+            }
+            transition(&|v| {
+                v.steam_setup = Status::Ready(crate::steam::Executable::preview().path);
+            });
+            finish("Demo SteamCMD repair completed. Nothing was downloaded.");
+        }
+        _ => return false,
+    }
+    true
+}
+
 impl Hub {
     pub fn new_power_preview(cc: &eframe::CreationContext<'_>, quick: bool) -> Self {
         theme(&cc.egui_ctx);
@@ -294,6 +427,15 @@ impl Hub {
             view.install.state_flags = None;
             view.config.server = PathBuf::from(r"C:\SatisHost Preview\Server");
             view.notice = "Demo only. Use a sample password, not a real one.".into();
+        } else {
+            view.steam = Some(crate::steam::Executable::preview());
+            view.steam_check = crate::steam::Check::Verified;
+            view.notice = "Preview only. No real server or files are connected.".into();
+            if cfg!(feature = "power-preview-only")
+                && std::env::args_os().any(|arg| arg == "--save-world-preview")
+            {
+                world(&mut view, true);
+            }
         }
         let status = Arc::new(Mutex::new(Arc::new(view)));
         let published = Arc::clone(&status);
@@ -306,6 +448,9 @@ impl Hub {
             .spawn(move || {
                 while let Ok(action) = rx.recv() {
                     if quick && quick_preview_action(&action, &published, &repaint, &events) {
+                        continue;
+                    }
+                    if !quick && updates_preview_action(&action, &published, &repaint, &events, &rx) {
                         continue;
                     }
                     let (label, final_online, transition) = match &action {
@@ -329,24 +474,37 @@ impl Hub {
                         repaint.request_repaint();
                         continue;
                     }
+                    if matches!(action, Action::Stop { restart: Some(_), .. }) {
+                        {
+                            let mut state = published.lock().unwrap();
+                            let v = Arc::make_mut(&mut state);
+                            v.stopping = true;
+                            v.busy = true;
+                            v.notice = "Demo restart: stopping the server".into();
+                        }
+                        repaint.request_repaint();
+                        std::thread::sleep(Duration::from_millis(750));
+                    }
                     {
                         let mut state = published.lock().unwrap();
                         let v = Arc::make_mut(&mut state);
                         v.stopping = !final_online;
                         if let Some(link) = transition {
                             v.link = link;
+                            v.booting = true;
                         }
                         v.busy = true;
                         v.observed_at = Some(Instant::now());
                     }
                     repaint.request_repaint();
-                    std::thread::sleep(Duration::from_millis(620));
+                    std::thread::sleep(Duration::from_millis(1_650));
                     {
                         let mut state = published.lock().unwrap();
                         let v = Arc::make_mut(&mut state);
                         world(v, final_online);
                         v.notice = label.into();
                         v.stopping = false;
+                        v.booting = false;
                         v.busy = false;
                         v.completed += 1;
                         v.observed_at = Some(Instant::now());

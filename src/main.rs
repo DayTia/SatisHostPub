@@ -57,7 +57,13 @@ fn main() -> eframe::Result<()> {
         };
         let options = native_options(viewport);
         return eframe::run_native(
-            "SatisHost · Polish preview",
+            if cfg!(feature = "power-preview-only")
+                && std::env::args_os().any(|arg| arg == "--save-world-preview")
+            {
+                "SatisHost - Save World audio test"
+            } else {
+                "SatisHost · Polish preview"
+            },
             options,
             Box::new(move |cc| Ok(Box::new(app::Hub::new_power_preview(cc, quick_preview)))),
         );

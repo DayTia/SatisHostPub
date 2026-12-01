@@ -198,10 +198,13 @@ impl Plan {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
     Preparing,
-    Downloading,
+    Downloading(Option<u8>),
     Extracting,
     VerifyBootstrap,
     Bootstrap,
+    RuntimeDownload(u8),
+    RuntimeInstalling,
+    RuntimeChecking,
     VerifyInstalled,
     HealthCheck,
     Publish,
@@ -212,10 +215,13 @@ impl Phase {
     pub fn label(self) -> &'static str {
         match self {
             Self::Preparing => "Preparing SteamCMD setup",
-            Self::Downloading => "Downloading Valve SteamCMD",
+            Self::Downloading(_) => "Downloading Valve SteamCMD",
             Self::Extracting => "Extracting the SteamCMD executable",
             Self::VerifyBootstrap => "Verifying the Valve bootstrap signature",
             Self::Bootstrap => "Setting up SteamCMD",
+            Self::RuntimeDownload(_) => "Downloading the SteamCMD runtime update",
+            Self::RuntimeInstalling => "Installing the SteamCMD runtime update",
+            Self::RuntimeChecking => "Checking the SteamCMD runtime",
             Self::VerifyInstalled => "Verifying the installed executable",
             Self::HealthCheck => "Checking SteamCMD startup",
             Self::Publish => "Saving the verified SteamCMD copy",
@@ -509,15 +515,21 @@ fn check_cancel(cancel: &AtomicBool) -> Result<()> {
 }
 
 trait Services {
-    fn download(&self, cancel: &AtomicBool) -> Result<Vec<u8>>;
+    fn download(&self, cancel: &AtomicBool, progress: &mut dyn FnMut(u8)) -> Result<Vec<u8>>;
     fn signer(&self, path: &Path) -> Result<Signer>;
-    fn quit(&self, path: &Path, timeout: Duration, cancel: &AtomicBool) -> Result<u32>;
+    fn quit(
+        &self,
+        path: &Path,
+        timeout: Duration,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(Phase),
+    ) -> Result<u32>;
 }
 
 struct Valve;
 
 impl Services for Valve {
-    fn download(&self, cancel: &AtomicBool) -> Result<Vec<u8>> {
+    fn download(&self, cancel: &AtomicBool, progress: &mut dyn FnMut(u8)) -> Result<Vec<u8>> {
         let client = reqwest::blocking::Client::builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
@@ -537,16 +549,18 @@ impl Services for Valve {
                 ),
             ));
         }
-        if response
-            .content_length()
-            .is_some_and(|len| len > ZIP_LIMIT as u64)
-        {
+        let total = response.content_length();
+        if total.is_some_and(|len| len > ZIP_LIMIT as u64) {
             return Err(Error::new(
                 ErrorKind::Package,
                 "Valve's SteamCMD ZIP exceeds the 8 MiB limit.",
             ));
         }
         let mut bytes = Vec::new();
+        let mut last_percent = download_percent(0, total);
+        if let Some(percent) = last_percent {
+            progress(percent);
+        }
         let mut buf = [0u8; 32 * 1024];
         loop {
             check_cancel(cancel)?;
@@ -570,6 +584,12 @@ impl Services for Valve {
                 ));
             }
             bytes.extend_from_slice(&buf[..read]);
+            if let Some(percent) = download_percent(bytes.len() as u64, total)
+                && last_percent != Some(percent)
+            {
+                last_percent = Some(percent);
+                progress(percent);
+            }
         }
         Ok(bytes)
     }
@@ -589,18 +609,168 @@ impl Services for Valve {
         }
     }
 
-    fn quit(&self, path: &Path, timeout: Duration, cancel: &AtomicBool) -> Result<u32> {
+    fn quit(
+        &self,
+        path: &Path,
+        timeout: Duration,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(Phase),
+    ) -> Result<u32> {
         #[cfg(windows)]
         {
-            windows::quit(path, timeout, cancel)
+            windows::quit(path, timeout, cancel, progress)
         }
         #[cfg(not(windows))]
         {
-            let _ = (path, timeout, cancel);
+            let _ = (path, timeout, cancel, progress);
             Err(Error::new(
                 ErrorKind::Bootstrap,
                 "Windows is required to run SteamCMD.",
             ))
+        }
+    }
+}
+
+fn download_percent(received: u64, total: Option<u64>) -> Option<u8> {
+    let total = total.filter(|&size| size > 0 && received <= size)?;
+    Some((u128::from(received) * 100 / u128::from(total)) as u8)
+}
+
+// Valve's signed updater writes e.g. "Downloading update (4,348 of 28,610 KB)..."
+// to its own bootstrap_log.txt. These are per-download counters, not a percent
+// of all setup; in particular the bootstrap can relaunch and fetch another set.
+#[cfg(any(windows, test))]
+mod runtime_progress {
+    use super::*;
+    use std::io::{Seek, SeekFrom};
+
+    fn counter(value: &str) -> Option<u64> {
+        let mut groups = value.split(',');
+        let first = groups.next()?;
+        if first.is_empty() || !first.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if value.contains(',') && first.len() > 3 {
+            return None;
+        }
+        let mut number = first.parse::<u64>().ok()?;
+        for g in groups {
+            if g.len() != 3 || !g.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            number = number
+                .checked_mul(1000)?
+                .checked_add(g.parse::<u64>().ok()?)?;
+        }
+        Some(number)
+    }
+
+    pub(super) fn measured_phase(line: &str) -> Option<Phase> {
+        let (_, message) = line.trim_end().strip_prefix('[')?.split_once("] ")?;
+        match message {
+            "Applying update..."
+            | "Extracting package..."
+            | "Installing update..."
+            | "Download Complete." => Some(Phase::RuntimeInstalling),
+            "Checking for update on startup"
+            | "Checking for available update..."
+            | "Checking for available updates..."
+            | "Verifying installation..."
+            | "Verifying all executable checksums" => Some(Phase::RuntimeChecking),
+            _ => {
+                let amounts = message
+                    .strip_prefix("Downloading update (")?
+                    .strip_suffix(" KB)...")?;
+                let (done, total) = amounts.split_once(" of ")?;
+                download_percent(counter(done)?, Some(counter(total)?)).map(Phase::RuntimeDownload)
+            }
+        }
+    }
+
+    pub(super) struct Log {
+        path: PathBuf,
+        offset: u64,
+        partial: Vec<u8>,
+        skip_line: bool,
+        last: Option<Phase>,
+    }
+
+    impl Log {
+        // A second health check must not redisplay counters from the first run.
+        pub(super) fn from_current_end(stage: &Path) -> Self {
+            let path = stage.join("logs").join("bootstrap_log.txt");
+            let offset = Self::len(&path).unwrap_or(0);
+            Self {
+                path,
+                offset,
+                partial: Vec::new(),
+                skip_line: false,
+                last: None,
+            }
+        }
+
+        fn len(path: &Path) -> Option<u64> {
+            let parent = files::ensure_plain(path.parent()?).ok()?;
+            if !parent.is_dir() {
+                return None;
+            }
+            let file = files::ensure_plain(path).ok()?;
+            file.is_file().then(|| file.len())
+        }
+
+        // Optional telemetry. A missing, locked or unrecognized log must never
+        // delay cancellation or turn a successful, verified installation into a failure.
+        pub(super) fn poll(&mut self, emit: &mut dyn FnMut(Phase)) {
+            let Some(len) = Self::len(&self.path) else {
+                return;
+            };
+            if len < self.offset {
+                self.offset = 0;
+                self.partial.clear();
+                self.skip_line = false;
+            }
+            if len == self.offset {
+                return;
+            }
+            if len - self.offset > 32 * 1024 {
+                self.offset = len - 32 * 1024;
+                self.partial.clear();
+                self.skip_line = true;
+            }
+            let Ok(mut file) = fs::File::open(&self.path) else {
+                return;
+            };
+            if file.seek(SeekFrom::Start(self.offset)).is_err() {
+                return;
+            }
+            let mut bytes = Vec::new();
+            if file
+                .take(len - self.offset)
+                .read_to_end(&mut bytes)
+                .is_err()
+            {
+                return;
+            }
+            self.offset += bytes.len() as u64;
+            for byte in bytes {
+                if byte == b'\n' {
+                    if !self.skip_line
+                        && let Ok(line) = std::str::from_utf8(&self.partial)
+                        && let Some(next) = measured_phase(line)
+                        && self.last != Some(next)
+                    {
+                        self.last = Some(next);
+                        emit(next);
+                    }
+                    self.partial.clear();
+                    self.skip_line = false;
+                } else if self.partial.len() >= 1024 {
+                    self.partial.clear();
+                    self.skip_line = true;
+                } else if !self.skip_line {
+                    self.partial.push(byte);
+                }
+            }
         }
     }
 }
@@ -840,8 +1010,10 @@ fn prepare(
         .tempdir_in(store.root())
         .map_err(|err| Error::io(err, "Create the disposable SteamCMD stage"))?;
     let path = stage.path().join(EXE);
-    progress(Phase::Downloading);
-    let archive = services.download(cancel)?;
+    progress(Phase::Downloading(None));
+    let archive = services.download(cancel, &mut |percent| {
+        progress(Phase::Downloading(Some(percent)));
+    })?;
     progress(Phase::Extracting);
     extract(&archive, &path, cancel)?;
     check_cancel(cancel)?;
@@ -850,7 +1022,7 @@ fn prepare(
     let original_hash = exe_hash(&path)?;
     check_cancel(cancel)?;
     progress(Phase::Bootstrap);
-    let bootstrap_exit = services.quit(&path, Duration::from_secs(180), cancel)?;
+    let bootstrap_exit = services.quit(&path, Duration::from_secs(180), cancel, &mut progress)?;
     check_cancel(cancel)?;
     // Valve bootstrap was observed to exit 7 or Windows -2 after replacing itself.
     // Require different bytes, a trusted replacement and a separate zero-exit startup.
@@ -867,7 +1039,7 @@ fn prepare(
         verify(&path, services)?;
         check_cancel(cancel)?;
         progress(Phase::HealthCheck);
-        health_exit = services.quit(&path, Duration::from_secs(60), cancel)?;
+        health_exit = services.quit(&path, Duration::from_secs(60), cancel, &mut progress)?;
         if health_exit == 0 {
             break;
         }
@@ -938,6 +1110,91 @@ mod tests {
         Replaced,
     }
 
+    #[test]
+    fn archive_percent_requires_a_known_nonzero_total() {
+        assert_eq!(download_percent(512, None), None);
+        assert_eq!(download_percent(0, Some(0)), None);
+        assert_eq!(download_percent(1001, Some(1000)), None);
+        assert_eq!(download_percent(0, Some(1000)), Some(0));
+        assert_eq!(download_percent(429, Some(1000)), Some(42));
+        assert_eq!(download_percent(1000, Some(1000)), Some(100));
+    }
+
+    #[test]
+    fn real_valve_runtime_counters_are_per_download_not_whole_setup() {
+        use runtime_progress::measured_phase as parse;
+        let runtime = |message: &str| parse(&format!("[2026-11-27 01:00:49] {message}"));
+        // Observed on the isolated 32-bit bootstrap, followed by the 64-bit update.
+        assert_eq!(
+            runtime("Downloading update (4,348 of 28,610 KB)..."),
+            Some(Phase::RuntimeDownload(15))
+        );
+        assert_eq!(
+            runtime("Downloading update (28,610 of 28,610 KB)..."),
+            Some(Phase::RuntimeDownload(100))
+        );
+        assert_eq!(
+            runtime("Extracting package..."),
+            Some(Phase::RuntimeInstalling)
+        );
+        assert_eq!(
+            runtime("Downloading update (58 of 30,203 KB)..."),
+            Some(Phase::RuntimeDownload(0))
+        );
+        assert_eq!(
+            runtime("Verifying installation..."),
+            Some(Phase::RuntimeChecking)
+        );
+        for invalid in [
+            "Downloading update (4,3 of 20 KB)...",
+            "Downloading update (21 of 20 KB)...",
+            "Downloading update (0 of 0 KB)...",
+            "Downloading update (9 of ? KB)...",
+            "Downloading update (18446744073709551616 of 5 KB)...",
+            "Manifest download: finished",
+        ] {
+            assert_eq!(runtime(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn runtime_log_skips_previous_launch_and_only_emits_complete_new_lines() {
+        let temp = tempfile::tempdir().unwrap();
+        let logs = temp.path().join("logs");
+        fs::create_dir(&logs).unwrap();
+        let path = logs.join("bootstrap_log.txt");
+        fs::write(&path, "[time] Downloading update (90 of 100 KB)...\n").unwrap();
+        let mut log = runtime_progress::Log::from_current_end(temp.path());
+        let mut events = Vec::new();
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        write!(file, "[time] Downloading update (2,600").unwrap();
+        log.poll(&mut |p| events.push(p));
+        assert!(events.is_empty());
+        write!(
+            file,
+            " of 10,000 KB)...\r\n[time] Downloading update (2,650 of 10,000 KB)...\n"
+        )
+        .unwrap();
+        log.poll(&mut |p| events.push(p));
+        assert_eq!(events, [Phase::RuntimeDownload(26)]);
+        // Never treat a suffix of an oversized line as a fresh update event.
+        write!(
+            file,
+            "{}[time] Downloading update (99 of 100 KB)...\n[time] Extracting package...\n",
+            "x".repeat(40_000)
+        )
+        .unwrap();
+        log.poll(&mut |p| events.push(p));
+        assert_eq!(
+            events,
+            [Phase::RuntimeDownload(26), Phase::RuntimeInstalling]
+        );
+        drop(file);
+        fs::write(&path, "[time] Verifying installation...\n").unwrap();
+        log.poll(&mut |p| events.push(p));
+        assert_eq!(events.last(), Some(&Phase::RuntimeChecking));
+    }
+
     struct Fixtures {
         signing: Signing,
         download_count: Cell<u32>,
@@ -961,8 +1218,10 @@ mod tests {
     }
 
     impl Services for Fixtures {
-        fn download(&self, _cancel: &AtomicBool) -> Result<Vec<u8>> {
+        fn download(&self, _cancel: &AtomicBool, progress: &mut dyn FnMut(u8)) -> Result<Vec<u8>> {
             self.download_count.set(self.download_count.get() + 1);
+            progress(42);
+            progress(100);
             Ok(archive(EXE, false, b"fixture stub"))
         }
 
@@ -986,7 +1245,13 @@ mod tests {
             }
         }
 
-        fn quit(&self, path: &Path, _timeout: Duration, cancel: &AtomicBool) -> Result<u32> {
+        fn quit(
+            &self,
+            path: &Path,
+            _timeout: Duration,
+            cancel: &AtomicBool,
+            _progress: &mut dyn FnMut(Phase),
+        ) -> Result<u32> {
             check_cancel(cancel)?;
             let count = self.quit_count.get() + 1;
             self.quit_count.set(count);

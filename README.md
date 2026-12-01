@@ -13,7 +13,8 @@
 - **Quick Start:** install or find the dedicated server, choose LAN or Internet, set the admin password and create or import a world.
 - **Server controls:** start, stop and restart the server. See player count, tick rate, CPU and RAM graphs, service status and live output in one place.
 - **Worlds and mods:** manage saves and starting areas, and review which compatible server mods are enabled.
-- **Updates and diagnostics:** check for and install SatisHost releases from the app, separately from dedicated server and SteamCMD updates. Keep local server rollback snapshots and export logs.
+- **Updates and diagnostics:** check for and install SatisHost releases from the app, separately from dedicated server and SteamCMD updates. Track download progress in each update card, keep local server rollback snapshots, and export logs.
+- **Save World:** manually save the running world from the server dashboard. The button gives separate press and release feedback.
 
 Worlds includes Satisfactory starting-area portraits ([artwork credits](assets/worlds/CREDITS.md)). Screenshots show sample data and may differ from the current release.
 
@@ -59,6 +60,6 @@ To package the app, also install Python 3:
 .\packaging\Build-Setup.ps1 -Hub '.\target\x86_64-pc-windows-msvc\release\satishost.exe' -Output '.\SatisHostSetup.exe' -Test
 ~~~
 
-For the exact public release source, use the source archive attached by GitHub to [v0.1.9](https://github.com/DayTia/SatisHostPub/releases/tag/v0.1.9).
+For the exact public release source, use the source archive attached by GitHub to [v0.2.0](https://github.com/DayTia/SatisHostPub/releases/tag/v0.2.0).
 
 Source is published for inspection and compilation. Third-party components retain their [respective licenses](docs/THIRD_PARTY.md). No separate SatisHost source license has been declared here.

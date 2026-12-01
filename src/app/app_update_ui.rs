@@ -58,12 +58,17 @@ impl Hub {
                 State::Downloading(offer, progress) => {
                     let fetched = progress.load(Ordering::Relaxed);
                     let mib = 1024. * 1024.;
-                    ui.add(
-                        egui::ProgressBar::new(fetched as f32 / offer.size as f32).text(format!(
-                            "{:.1} / {:.1} MiB",
+                    ui_parts::progress(
+                        ui,
+                        &format!(
+                            "Downloading update ({:.1} / {:.1} MiB)",
                             fetched as f64 / mib,
                             offer.size as f64 / mib
-                        )),
+                        ),
+                        (offer.size > 0).then(|| {
+                            (100. * fetched as f64 / offer.size as f64).min(100.) as f32
+                        }),
+                        self.reduced_motion,
                     );
                 }
                 State::Staged(_, _) => {
