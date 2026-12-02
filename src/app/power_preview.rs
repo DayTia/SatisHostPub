@@ -96,15 +96,15 @@ pub(super) fn world(v: &mut View, online: bool) {
     v.sessions = online.then(|| crate::api::Sessions {
         sessions: vec![crate::api::Session {
             session_name: "Copper Works".into(),
-            save_headers: vec![crate::api::SaveHeader {
-                save_name: "Copper Works_autosave_0".into(),
+            save_headers: (0..8).map(|i| crate::api::SaveHeader {
+                save_name: format!("Copper Works_autosave_{i}"),
                 map_name: "Grass Fields".into(),
                 build_version: Some(415_558),
-                save_date_time: "2026-11-27T18:02:00Z".into(),
+                save_date_time: format!("2026-11-27T18:{:02}:00Z", 42 - 5 * i),
                 play_duration_seconds: Some(15_300),
                 is_modded_save: Some(false),
                 is_creative_mode_enabled: Some(false),
-            }],
+            }).collect(),
         }],
     });
     v.error = false;
@@ -432,7 +432,7 @@ impl Hub {
             view.steam_check = crate::steam::Check::Verified;
             view.notice = "Preview only. No real server or files are connected.".into();
             if cfg!(feature = "power-preview-only")
-                && std::env::args_os().any(|arg| arg == "--save-world-preview")
+                && std::env::args_os().any(|arg| arg == "--save-world-preview" || arg == "--save-library-preview")
             {
                 world(&mut view, true);
             }
@@ -520,6 +520,11 @@ impl Hub {
         });
         hub.quick_setup = Some(false);
         hub.simulated_power = true;
+        if !quick && cfg!(feature = "power-preview-only")
+            && std::env::args_os().any(|arg| arg == "--save-library-preview")
+        {
+            hub.go(Page::Worlds);
+        }
         if quick {
             hub.open_quick_window();
         }

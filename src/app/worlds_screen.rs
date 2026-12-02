@@ -626,9 +626,7 @@ impl Hub {
         });
     }
 
-    pub(in crate::app) fn worlds(&mut self, ui: &mut Ui, v: &View, ready: bool) {
-        self.covers.pump(ui.ctx());
-        let online = connected(v, ready);
+    pub(in crate::app) fn worlds_tabs(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
             for (tab, label, mark) in [
                 (WorldsTab::Library, "Save library", Mark::Library),
@@ -647,6 +645,11 @@ impl Hub {
                 }
             }
         });
+    }
+
+    pub(in crate::app) fn worlds_body(&mut self, ui: &mut Ui, v: &View, ready: bool) {
+        self.covers.pump(ui.ctx());
+        let online = connected(v, ready);
         if self.worlds_tab != WorldsTab::Create && !matches!(v.link, Link::Connected) {
             self.worlds_connection_notice(ui);
         }
@@ -809,17 +812,15 @@ impl Hub {
                         body.show_body_unindented(ui, |ui| {
                             if !shown || reveal < 1. { ui.disable(); }
                             ui.add_space(5.);
-                            let mut draw_saves = |ui: &mut Ui| {
-                                for (i, save) in session.save_headers.iter().enumerate() {
-                                    let selected = selection.as_ref().is_some_and(|p| p.0 == *name && p.1 == save.save_name);
-                                    if ui.push_id((&name, &save.save_name, i), |ui| save_row(ui, save, selected)).inner {
-                                        selection = Some((name.clone(), save.save_name.clone()));
-                                    }
+                            // The page already scrolls. A nested scroll viewport inside
+                            // the animated disclosure can measure at its clipped height
+                            // during expansion and leave only one save visible.
+                            for (i, save) in session.save_headers.iter().enumerate() {
+                                let selected = selection.as_ref().is_some_and(|p| p.0 == *name && p.1 == save.save_name);
+                                if ui.push_id((&name, &save.save_name, i), |ui| save_row(ui, save, selected)).inner {
+                                    selection = Some((name.clone(), save.save_name.clone()));
                                 }
-                            };
-                            if count > 4 {
-                                egui::ScrollArea::vertical().id_salt(("restore-points",name)).max_height(245.).show(ui, draw_saves);
-                            } else { draw_saves(ui); }
+                            }
                             if count == 0 { muted(ui, "This session has no saves yet."); }
                             ui.add_space(6.);
                             let mut auto_load = startup == Some(name.as_str());
@@ -1536,7 +1537,10 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default()
-                        .show(ctx, |ui| self.hub.worlds(ui, &self.view, true));
+                        .show(ctx, |ui| {
+                            self.hub.worlds_tabs(ui);
+                            self.hub.worlds_body(ui, &self.view, true);
+                        });
                 },
             );
             self.labels = output

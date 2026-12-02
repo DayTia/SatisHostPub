@@ -674,7 +674,7 @@ enum RunStatus {
 }
 
 impl Hub {
-    pub(in crate::app) fn console(&mut self, ui: &mut egui::Ui, v: &View, ready: bool) {
+    pub(in crate::app) fn console_tabs(&mut self, ui: &mut egui::Ui) {
         ui.label(
             RichText::new(
                 "Server output, installation progress, and SatisHost events in one place.",
@@ -708,6 +708,14 @@ impl Hub {
                 });
             });
         ui.add_space(12.);
+    }
+
+    pub(in crate::app) fn console(&mut self, ui: &mut egui::Ui, v: &View, ready: bool) {
+        self.console_tabs(ui);
+        self.console_body(ui, v, ready);
+    }
+
+    pub(in crate::app) fn console_body(&mut self, ui: &mut egui::Ui, v: &View, ready: bool) {
         let preview = self.simulated_power;
         let mut lines = if preview {
             sample_activity()

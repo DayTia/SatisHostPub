@@ -2280,3 +2280,60 @@ fn dashboard_save_world_sits_under_both_caps_and_waits_for_the_worker() {
     screen.change(|v| {v.completed += 1; v.error = true;});
     assert!(screen.has("Save failed"));
 }
+
+#[test]
+fn long_save_list_scrolls_as_a_page_while_world_and_update_tabs_stay_pinned() {
+    let at = |screen: &Screen, name: &str| {
+        screen.labels.iter().find(|(label, _)| label == name).map(|(_, rect)| *rect)
+    };
+    let scroll = |screen: &mut Screen, delta| {
+        screen.frame(vec![
+            egui::Event::PointerMoved(egui::pos2(screen.size.x * 0.54, screen.size.y * 0.62)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0., delta),
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        screen.settle();
+    };
+    for width in [650., 1100.] {
+        let mut v = power_preview::preview_view();
+        power_preview::world(&mut v, true);
+        let mut screen = Screen::new(v, Vec2::new(width, 485.));
+        screen.hub.simulated_power = true;
+        screen.hub.go(Page::Worlds);
+        screen.settle();
+        let library = at(&screen, "Save library").expect("library tab");
+        let import = at(&screen, "Import save").expect("import tab");
+        // Multiple distinct save rows, not merely multiple labels in one row.
+        let first = at(&screen, "Copper Works_autosave_0").expect("first save row");
+        let second = at(&screen, "Copper Works_autosave_1").expect("second save row");
+        assert!(second.top() > first.bottom());
+        for _ in 0..8 {
+            if at(&screen, "Copper Works_autosave_7").is_some() { break; }
+            scroll(&mut screen, -170.);
+        }
+        assert!(at(&screen, "Copper Works_autosave_7").is_some(), "width={width}");
+        assert_eq!(at(&screen, "Import save"), Some(import));
+        screen.click_at(import.center());
+        assert!(screen.hub.worlds_tab == WorldsTab::Import);
+        screen.click_at(library.center());
+        assert!(screen.hub.worlds_tab == WorldsTab::Library);
+        assert!(at(&screen, "Copper Works_autosave_7").is_some(), "library scroll restored");
+
+        screen.hub.go(Page::Steam);
+        screen.settle();
+        let steam = at(&screen, "SteamCMD setup").expect("SteamCMD tab");
+        let app = at(&screen, "SatisHost update").expect("app update tab");
+        let body_before = at(&screen, "Dedicated server").expect("game update pane");
+        scroll(&mut screen, -330.);
+        assert_ne!(at(&screen, "Dedicated server"), Some(body_before));
+        assert_eq!(at(&screen, "SteamCMD setup"), Some(steam));
+        assert_eq!(at(&screen, "SatisHost update"), Some(app));
+        screen.click_at(steam.center());
+        assert!(screen.hub.steam_setup);
+        screen.click_at(app.center());
+        assert!(screen.hub.app_update_tab && !screen.hub.steam_setup);
+    }
+}

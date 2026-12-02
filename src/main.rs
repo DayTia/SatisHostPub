@@ -61,6 +61,10 @@ fn main() -> eframe::Result<()> {
                 && std::env::args_os().any(|arg| arg == "--save-world-preview")
             {
                 "SatisHost - Save World audio test"
+            } else if cfg!(feature = "power-preview-only")
+                && std::env::args_os().any(|arg| arg == "--save-library-preview")
+            {
+                "SatisHost - Save Library test"
             } else {
                 "SatisHost · Polish preview"
             },

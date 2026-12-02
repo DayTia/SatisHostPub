@@ -882,26 +882,7 @@ impl Hub {
                 ui.add_enabled_ui(!self.quick.open, |ui| self.page_content(ui, &v, ready));
                 return;
             }
-            let tab = match self.page {
-                Page::Worlds => self.worlds_tab as u8,
-                Page::Settings if self.settings_directory => u8::MAX,
-                Page::Settings => self.settings_tab as u8,
-                Page::Steam => u8::from(self.steam_setup),
-                _ => 0,
-            };
-            egui::ScrollArea::vertical()
-                .drag_to_scroll(ctx.input(|i| i.any_touches()))
-                .id_salt((self.page.name(), tab))
-                .auto_shrink([false; 2])
-                .show(ui, |ui| {
-                    let enter_tab = if self.page == Page::Settings { 0 } else { tab };
-                    if self.page != Page::Settings {
-                        pages::settings_native::motion::clear(ctx);
-                    }
-                    cards::enter_page(ui, self.page.name(), enter_tab);
-                    ui.add_enabled_ui(!self.quick.open, |ui| self.page_content(ui, &v, ready));
-                    ui.add_space(5.0);
-                });
+            self.scrollable_page(ui, &v, ready);
         });
         #[cfg(windows)]
         let tray_notice_open = self.tray_notice_open;
@@ -914,6 +895,40 @@ impl Hub {
         }
         self.application_update_dialog(ctx, &v, ready);
     }
+    fn scrollable_page(&mut self, ui: &mut egui::Ui, v: &View, ready: bool) {
+        // Navigation is painted before the scroll viewport. Only the selected
+        // tab's content moves, and each tab retains its own scroll position.
+        if !v.blocked && v.observed_at.is_some() {
+            ui.add_enabled_ui(!self.quick.open, |ui| match self.page {
+                Page::Worlds => self.worlds_tabs(ui),
+                Page::Steam => self.steam_tabs(ui),
+                Page::Console => self.console_tabs(ui),
+                _ => {}
+            });
+        }
+        let tab = match self.page {
+            Page::Worlds => self.worlds_tab as u8,
+            Page::Settings if self.settings_directory => u8::MAX,
+            Page::Settings => self.settings_tab as u8,
+            Page::Steam => if self.app_update_tab { 2 } else { u8::from(self.steam_setup) },
+            Page::Console => u8::from(self.diagnostics),
+            _ => 0,
+        };
+        egui::ScrollArea::vertical()
+            .drag_to_scroll(ui.ctx().input(|i| i.any_touches()))
+            .id_salt((self.page.name(), tab))
+            .auto_shrink([false; 2])
+            .show(ui, |ui| {
+                let enter_tab = if self.page == Page::Settings { 0 } else { tab };
+                if self.page != Page::Settings {
+                    pages::settings_native::motion::clear(ui.ctx());
+                }
+                cards::enter_page(ui, self.page.name(), enter_tab);
+                ui.add_enabled_ui(!self.quick.open, |ui| self.page_content(ui, v, ready));
+                ui.add_space(5.0);
+            });
+    }
+
     fn page_content(&mut self, ui: &mut egui::Ui, v: &View, ready: bool) {
         if v.blocked {
             section(ui, "Workspace unavailable");
@@ -943,11 +958,11 @@ impl Hub {
         }
         match self.page {
             Page::Overview => self.overview(ui, v, ready),
-            Page::Worlds => self.worlds(ui, v, ready),
-            Page::Steam => self.steam(ui, v, ready),
+            Page::Worlds => self.worlds_body(ui, v, ready),
+            Page::Steam => self.steam_body(ui, v, ready),
             Page::Mods => self.mods(ui, v, ready),
             Page::Settings => self.settings(ui, v, ready),
-            Page::Console => self.console(ui, v, ready),
+            Page::Console => self.console_body(ui, v, ready),
         }
     }
 }

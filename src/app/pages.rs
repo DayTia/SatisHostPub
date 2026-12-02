@@ -303,10 +303,17 @@ impl Hub {
         self.send(Action::Configure(Box::new(config)));
     }
 
-    pub(super) fn steam(&mut self, ui: &mut Ui, v: &View, ready: bool) {
-        ui.add_space(12.);
+    pub(super) fn steam_tabs(&mut self, ui: &mut Ui) {
         updates::tabs(ui, &mut self.steam_setup, &mut self.app_update_tab);
-        ui.add_space(18.);
+        ui.add_space(10.);
+    }
+
+    pub(super) fn steam(&mut self, ui: &mut Ui, v: &View, ready: bool) {
+        self.steam_tabs(ui);
+        self.steam_body(ui, v, ready);
+    }
+
+    pub(super) fn steam_body(&mut self, ui: &mut Ui, v: &View, ready: bool) {
         if self.app_update_tab {
             self.application_updates(ui, v, ready);
             return;
