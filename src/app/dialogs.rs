@@ -84,9 +84,21 @@ impl Tone {
 }
 
 impl DialogFocus {
-    fn closed(&mut self) {
+    pub(super) fn closed(&mut self) {
         self.active = None;
         self.restore = self.opener.take();
+    }
+
+    pub(super) fn update_confirmation(
+        &mut self, ctx: &egui::Context, safe_to_restart: bool,
+    ) -> ((bool, bool), bool) {
+        self.sheet(ctx, "Restart SatisHost to update?", Tone::Decision, |ui, first| {
+            message(ui,
+                "SatisHost will close completely. Setup will install the new version, then reopen the app. The game server and saved worlds will not be changed.",
+                (!safe_to_restart).then_some("Stop the server and wait for maintenance to finish before installing."),
+            );
+            actions(ui, first, "Cancel", Some(("Update and restart", safe_to_restart, true)))
+        })
     }
 
     fn sheet<T>(

@@ -488,15 +488,20 @@ impl Hub {
                             muted(ui, format!("{} · previous installation",
                                 snapshot.install.branch.as_deref().map_or("Unknown branch", |b| if b == "public" { "Public" } else { b })));
                         };
-                        if ui.available_width() >= 320. {
-                            ui.horizontal(|ui| {
-                                ui.vertical(summary);
-                                updates::right(ui, 34., |ui| restore(hub, ui));
-                            });
-                        } else {
-                            summary(ui);
+                        summary(ui);
+                        ui.horizontal_wrapped(|ui| {
                             restore(hub, ui);
-                        }
+                            if let Some(build) = &snapshot.install.build
+                                && updates::action(ui, "Delete snapshot", None, 133., stopped && !v.interrupted, false, None)
+                                    .on_hover_text("Stop the server before deleting local version snapshots.")
+                                    .clicked()
+                            {
+                                hub.ask("Delete this version snapshot?",
+                                    format!("Permanently remove local build {build}. You will no longer be able to roll back to this copy. The active installation and current saves are unaffected; any save or configuration folders inside this snapshot are archived separately."),
+                                    "Delete snapshot",
+                                    Action::DeleteSnapshot { id: snapshot.id.clone(), build: build.clone() });
+                            }
+                        });
                         ui.add_space(8.);
                     });
                 }

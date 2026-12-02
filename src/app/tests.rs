@@ -455,6 +455,38 @@ fn maintenance_confirms_the_current_target_and_invalidates_missing_snapshots() {
 }
 
 #[test]
+fn snapshot_delete_is_confirmed_for_the_exact_build_and_cancels_safely() {
+    let mut v = stopped_install();
+    v.snapshots.push(crate::steam::Snapshot {
+        id: "version-123".into(),
+        install: files::Install { build: Some("100".into()), ..Default::default() },
+    });
+    let mut screen = Screen::new(v, Vec2::new(1160., 800.));
+    screen.click("Updates");
+    screen.click("Delete snapshot");
+    assert!(screen.has("Delete this version snapshot?"));
+    assert!(screen.rx.try_recv().is_err());
+    screen.change(|v| v.snapshots[0].install.build = Some("101".into()));
+    screen.click("Delete snapshot");
+    assert!(screen.rx.try_recv().is_err());
+    screen.click("Cancel");
+    screen.click("Delete snapshot");
+    screen.click("Delete snapshot");
+    assert!(matches!(screen.rx.try_recv(), Ok(Action::DeleteSnapshot { id, build }) if id == "version-123" && build == "101"));
+}
+
+#[test]
+fn app_update_warning_uses_the_shared_dialog_and_can_be_cancelled() {
+    let mut screen = Screen::new(stopped_install(), Vec2::new(820., 600.));
+    screen.hub.app_update_confirm = true;
+    screen.settle();
+    assert!(screen.has("Restart SatisHost to update?"));
+    assert!(screen.has("Update and restart"));
+    screen.click("Cancel");
+    assert!(!screen.hub.app_update_confirm);
+}
+
+#[test]
 fn short_channel_list_exposes_other_builds_before_selecting_them() {
     let mut v = stopped_install();
     for (name, number, locked) in [

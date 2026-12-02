@@ -162,25 +162,13 @@ impl Hub {
             return;
         }
         let safe_to_restart = can_restart(v, ready) && self.pending.is_none();
-        let mut accept = false;
-        let mut cancel = false;
-        let dialog = egui::Modal::new(egui::Id::new("satishost-app-update-confirm")).show(ctx, |ui| {
-            ui.set_max_width(375.);
-            ui.heading("Restart SatisHost to update?");
-            muted(ui, "SatisHost will close completely. Setup will install the new version, then reopen the app. The game server and saved worlds will not be changed.");
-            ui.add_space(10.);
-            if !safe_to_restart {
-                muted(ui, "The server must be stopped and maintenance must be finished.");
-            }
-            ui.horizontal_wrapped(|ui| {
-                cancel = ui_parts::action(ui, "Cancel", None, 95., true, false, None).clicked();
-                accept = ui_parts::action(ui, "Update and restart", None, 165., safe_to_restart, true, None).clicked();
-            });
-        });
-        if cancel || dialog.should_close() {
+        let ((cancel, accept), dismiss) = self.dialog_focus.update_confirmation(ctx, safe_to_restart);
+        if cancel || dismiss {
             self.app_update_confirm = false;
+            self.dialog_focus.closed();
         } else if accept && safe_to_restart {
             self.app_update_confirm = false;
+            self.dialog_focus.closed();
             #[cfg(windows)]
             match self.app_updater.install() {
                 Ok(()) => {

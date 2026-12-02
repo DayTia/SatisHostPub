@@ -613,6 +613,46 @@ impl Store {
         Ok(())
     }
 
+    pub fn delete_snapshot(&self, config: &Config, id: &str, build: &str, log: &Log) -> Result<()> {
+        ensure!(!self.interrupted(), "Recover the interrupted maintenance swap first");
+        ensure!(valid_id(id, "version-"), "Invalid snapshot name");
+        let versions = self.snapshots_dir();
+        ensure!(ensure_plain(&self.base)?.is_dir() && ensure_plain(&versions)?.is_dir(),
+            "Snapshot storage is not a regular directory");
+        let target = versions.join(id);
+        ensure!(ensure_plain(&target)?.is_dir(), "Snapshot is not a regular directory");
+        let current = inspect(&target);
+        ensure!(steam_ready(&current) && current.build.as_deref() == Some(build),
+            "The selected snapshot changed; refresh before deleting");
+        let target_path = fs::canonicalize(&target)?;
+        for (_, selected) in data_roots(config) {
+            if let Ok(selected) = fs::canonicalize(selected) {
+                ensure!(!selected.starts_with(&target_path), "Current saved data is inside this snapshot");
+            }
+        }
+        // Reject linked descendants before inspecting or deleting a version.
+        let _ = tree_size(&target)?;
+        let paths = ["FactoryGame/Saved", "FactoryGame/Configs"];
+        if paths.iter().any(|name| target.join(name).exists()) {
+            let backups = self.base.join("data");
+            fs::create_dir_all(&backups)?;
+            ensure!(ensure_plain(&backups)?.is_dir(), "Backup path is not a regular directory");
+            let stash = tempfile::Builder::new().prefix("backup-").tempdir_in(&backups)?;
+            for name in paths {
+                let saved = target.join(name);
+                if saved.exists() {
+                    copy_tree(&saved, &stash.path().join(saved.file_name().unwrap()))?;
+                }
+            }
+            let archived = backups.join(format!("snapshot-data-{id}-{}", timestamp()?));
+            fs::rename(stash.path(), &archived).context("Keep saved data from the old snapshot")?;
+            log.add("HUB", format!("Kept old snapshot saves and configuration at {}", archived.display()));
+        }
+        fs::remove_dir_all(&target).context("Delete only the reviewed local version snapshot")?;
+        log.add("HUB", format!("Deleted local Steam version snapshot {id} (build {build})"));
+        Ok(())
+    }
+
     pub fn rollback(
         &self,
         config: &Config,
@@ -1010,6 +1050,40 @@ mod tests {
         assert_eq!(fs::read_to_string(save)?, "current");
         assert_eq!(store.snapshots()?.len(), 2);
         assert!(!store.interrupted());
+        Ok(())
+    }
+
+    #[test]
+    fn deleting_a_snapshot_revalidates_build_and_keeps_saved_data() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("active");
+        fixture(&root, 200)?;
+        let store = Store::for_root(&root)?;
+        let id = "version-123";
+        let old = store.snapshots_dir().join(id);
+        fixture(&old, 100)?;
+        let save = old.join("FactoryGame/Saved/SaveGames/server/old.sav");
+        fs::create_dir_all(save.parent().unwrap())?;
+        fs::write(&save, "old")?;
+        let active_save = root.join("FactoryGame/Saved/SaveGames/server/new.sav");
+        fs::create_dir_all(active_save.parent().unwrap())?;
+        fs::write(&active_save, "current")?;
+        let config = Config { server: root.clone(), saved: tmp.path().join("other"), ..Default::default() };
+        let log = Log::default();
+        assert!(store.delete_snapshot(&config, "../active", "200", &log).is_err());
+        assert!(store.delete_snapshot(&config, id, "200", &log).is_err());
+        let mut unsafe_config = config.clone();
+        unsafe_config.saved = old.join("FactoryGame/Saved");
+        assert!(store.delete_snapshot(&unsafe_config, id, "100", &log).is_err());
+        fs::write(store.journal(), "{}")?;
+        assert!(store.delete_snapshot(&config, id, "100", &log).is_err());
+        fs::remove_file(store.journal())?;
+        store.delete_snapshot(&config, id, "100", &log)?;
+        assert!(store.snapshots()?.is_empty());
+        assert_eq!(inspect(&root).build.as_deref(), Some("200"));
+        assert_eq!(fs::read_to_string(active_save)?, "current");
+        let backup = fs::read_dir(store.base.join("data"))?.next().unwrap()?.path();
+        assert_eq!(fs::read_to_string(backup.join("Saved/SaveGames/server/old.sav"))?, "old");
         Ok(())
     }
 

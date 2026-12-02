@@ -196,6 +196,11 @@ impl Confirm {
             Action::Rollback(id) => {
                 dashboard::stopped(v) && !v.interrupted && v.snapshots.iter().any(|s| &s.id == id)
             }
+            Action::DeleteSnapshot { id, build } => {
+                dashboard::stopped(v)
+                    && !v.interrupted
+                    && v.snapshots.iter().any(|s| &s.id == id && s.install.build.as_ref() == Some(build))
+            }
             Action::Recover => dashboard::stopped(v) && v.interrupted,
             Action::Backup => dashboard::stopped(v),
             Action::EnableForwarding(id) => {

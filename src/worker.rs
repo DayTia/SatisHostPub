@@ -197,6 +197,7 @@ pub enum Action {
         idle: bool,
     },
     Rollback(String),
+    DeleteSnapshot { id: String, build: String },
     Recover,
     Backup,
     Worlds,
@@ -269,6 +270,7 @@ impl Action {
             Self::ClearModStage => "Closing the package review",
             Self::ChangeMods(_, _) => "Applying the server mod selection",
             Self::Rollback(_) => "Restoring the version snapshot",
+            Self::DeleteSnapshot { .. } => "Deleting the local version snapshot",
             Self::Recover => "Recovering the installation swap",
             Self::Backup => "Backing up saved data",
             Self::Worlds => "Reading the save inventory",
@@ -2892,6 +2894,15 @@ impl Worker {
                 } else {
                     self.run_update(false)?;
                 }
+            }
+            Action::DeleteSnapshot { id, build } => {
+                self.stopped()?;
+                let config = self.view.config.clone();
+                self.say("Deleting the selected local version snapshot");
+                self.publish();
+                Store::for_root(&config.server)?.delete_snapshot(&config, &id, &build, &self.log)?;
+                self.refresh();
+                self.say("Local version snapshot deleted; active server and saves kept");
             }
             Action::Rollback(id) => {
                 self.stopped()?;
