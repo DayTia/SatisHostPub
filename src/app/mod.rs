@@ -903,6 +903,7 @@ impl Hub {
                 Page::Worlds => self.worlds_tabs(ui),
                 Page::Steam => self.steam_tabs(ui),
                 Page::Console => self.console_tabs(ui),
+                Page::Mods => self.mods_tabs(ui),
                 _ => {}
             });
         }
@@ -912,6 +913,7 @@ impl Hub {
             Page::Settings => self.settings_tab as u8,
             Page::Steam => if self.app_update_tab { 2 } else { u8::from(self.steam_setup) },
             Page::Console => u8::from(self.diagnostics),
+            Page::Mods => self.mods_scroll_tab(),
             _ => 0,
         };
         egui::ScrollArea::vertical()

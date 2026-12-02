@@ -1081,6 +1081,28 @@ impl Hub {
         );
     }
 
+    pub(super) fn mods_tabs(&mut self, ui: &mut egui::Ui) {
+        dock(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (source, name, glyph) in [
+                    (Source::Server, "Installed on server", Glyph::Package),
+                    (Source::Game, "From your game", Glyph::Desktop),
+                ] {
+                    if source_button(ui, name, glyph, self.mod_browser.source == source) {
+                        self.mod_browser.source = source;
+                        self.mod_browser.page = 0;
+                        self.mod_browser.filter.clear();
+                    }
+                }
+            });
+        });
+        ui.add_space(8.);
+    }
+
+    pub(super) fn mods_scroll_tab(&self) -> u8 {
+        u8::from(self.mod_browser.source == Source::Game)
+    }
+
     pub(super) fn mods(&mut self, ui: &mut egui::Ui, v: &View, ready: bool) {
         let width = ui
             .available_rect_before_wrap()
@@ -1206,20 +1228,6 @@ impl Hub {
             }
         });
         ui.add_space(7.);
-        dock(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for (source, name, glyph) in [
-                    (Source::Server, "Installed on server", Glyph::Package),
-                    (Source::Game, "From your game", Glyph::Desktop),
-                ] {
-                    if source_button(ui, name, glyph, self.mod_browser.source == source) {
-                        self.mod_browser.source = source;
-                        self.mod_browser.page = 0;
-                        self.mod_browser.filter.clear();
-                    }
-                }
-            });
-        });
         let from_game = self.mod_browser.source == Source::Game;
         if from_game && v.inventory.client_profiles.len() > 1 {
             let labels: Vec<_> = v
