@@ -1,13 +1,13 @@
 #[path = "../../build_version.rs"]
 mod build_version;
 
-use std::{env, fs, path::Path, path::PathBuf, process::Command};
+use std::{env, fs, path::PathBuf, process::Command};
 fn main() {
     println!("cargo:rerun-if-changed=resources/setup.rc");
     println!("cargo:rerun-if-changed=resources/setup.ico");
     println!("cargo:rerun-if-changed=resources/uninstall.ico");
     let (version, numbers) = build_version::read(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+        &env::current_dir().expect("Cargo package directory").join("../.."),
         env!("CARGO_PKG_VERSION"),
     );
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {

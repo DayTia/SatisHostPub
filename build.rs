@@ -1,12 +1,12 @@
 mod build_version;
 
-use std::{env, fs, path::Path, path::PathBuf, process::Command};
+use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
     const ICON: &str = "packaging/setup/resources/app.ico";
     println!("cargo:rerun-if-changed={ICON}");
     let (version, numbers) = build_version::read(
-        Path::new(env!("CARGO_MANIFEST_DIR")), env!("CARGO_PKG_VERSION"),
+        &env::current_dir().expect("Cargo package directory"), env!("CARGO_PKG_VERSION"),
     );
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
         || env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc")
